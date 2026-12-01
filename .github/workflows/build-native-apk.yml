@@ -1,0 +1,46 @@
+name: Build Chatly Native APK
+on:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, cache: true }
+      - name: Bundle se Flutter project banao
+        run: |
+          python3 - <<'PY'
+          import re,os
+          t=open('chatly_bundle.txt',encoding='utf-8').read()
+          parts=re.split(r'^@@@FILE (.+)$',t,flags=re.M)
+          for i in range(1,len(parts),2):
+              p=parts[i].strip(); c=parts[i+1].lstrip('\n')
+              os.makedirs(os.path.dirname(p) or '.',exist_ok=True)
+              open(p,'w',encoding='utf-8').write(c)
+              print('wrote',p)
+          PY
+      - name: Android project generate + settings
+        working-directory: native
+        run: |
+          flutter create --platforms=android --org com.chatly --project-name chatly .
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q 'permission.INTERNET' $M || sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.CAMERA"/>\n    <application|' $M
+          sed -i 's|android:label="[^"]*"|android:label="Chatly"|' $M
+          for G in android/app/build.gradle android/app/build.gradle.kts; do
+            [ -f $G ] && sed -i -E 's/minSdk(Version)?( =)? ?flutter\.minSdkVersion/minSdk\1\2 23/' $G || true
+          done
+          grep -n "minSdk" android/app/build.gradle* || true
+      - name: Build release APK
+        working-directory: native
+        run: |
+          flutter pub get
+          flutter analyze || true
+          flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Chatly-Native-APK
+          path: native/build/app/outputs/flutter-apk/app-release.apk
+          
