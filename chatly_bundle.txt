@@ -1,0 +1,1213 @@
+@@@FILE native/pubspec.yaml
+name: chatly
+description: Chatly native app
+publish_to: "none"
+version: 13.0.0+13
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+  firebase_core: ^3.6.0
+  firebase_database: ^11.1.4
+  firebase_auth: ^5.3.1
+  crypto: ^3.0.5
+  shared_preferences: ^2.3.2
+  path_provider: ^2.1.4
+  image_picker: ^1.1.2
+  file_picker: ^8.1.2
+  open_filex: ^4.5.0
+flutter:
+  uses-material-design: true
+
+@@@FILE native/lib/auth_screen.dart
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_database/firebase_database.dart';
+import 'package:flutter/material.dart';
+import 'core.dart';
+import 'main.dart';
+
+class AuthScreen extends StatefulWidget {
+  final VoidCallback onDone;
+  const AuthScreen({super.key, required this.onDone});
+  @override
+  State<AuthScreen> createState() => _AuthScreenState();
+}
+
+class _AuthScreenState extends State<AuthScreen> {
+  bool signup = false, busy = false;
+  String err = '';
+  final name = TextEditingController(), un = TextEditingController(), em = TextEditingController(), pin = TextEditingController();
+
+  Future<void> go() async {
+    final cu = cleanUn(un.text);
+    final u = cu.length > 15 ? cu.substring(0, 15) : cu;
+    final p = pin.text.trim(), nm = name.text.trim(), mail = em.text.trim().toLowerCase();
+    if (u.length < 3) return setState(() => err = 'Username must be at least 3 letters or numbers');
+    if (signup ? (p.length < 6 || p.length > 20) : p.length < 4) {
+      return setState(() => err = signup ? 'Password must be 6 to 20 characters' : 'Enter your password');
+    }
+    if (signup && nm.isEmpty) return setState(() => err = 'Please enter your name');
+    if (signup && !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(mail)) return setState(() => err = 'Enter a valid email address');
+    setState(() {
+      busy = true;
+      err = '';
+    });
+    try {
+      final h = sha256Hex('$u:$p');
+      if (signup) {
+        final uid = 'u${randStr(10)}';
+        final r = await fdb.ref('rooms/_n/$u').runTransaction((cur) {
+          if (cur != null) return Transaction.abort();
+          return Transaction.success({'uid': uid, 'name': nm, 'dp': '', 'dpf': ''});
+        });
+        if (!r.committed) throw 'This username is already taken. Please choose another.';
+        try {
+          await FirebaseAuth.instance.createUserWithEmailAndPassword(email: mail, password: '${randStr(18)}Aa1');
+          await FirebaseAuth.instance.signOut();
+        } on FirebaseAuthException catch (e) {
+          if (e.code == 'email-already-in-use') {
+            await fdb.ref('rooms/_n/$u').remove();
+            throw 'This email is already registered with another account';
+          }
+        } catch (_) {}
+        await fdb.ref().update({'rooms/_p/$u': h, 'rooms/_em/$u': mail});
+        await Session.save(uid, u, nm);
+      } else {
+        final a = await fdb.ref('rooms/_n/$u').get();
+        final b = await fdb.ref('rooms/_p/$u').get();
+        final v = asMap(a.value);
+        if (!a.exists || b.value != h) throw 'Incorrect username or password';
+        await Session.save(v['uid'], u, v['name'] ?? u);
+      }
+      widget.onDone();
+    } catch (e) {
+      setState(() => err = e is String ? e : 'Failed. Check your connection.');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Widget f(TextEditingController c, String h, {bool pw = false, TextInputType? t}) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: TextField(controller: c, obscureText: pw, keyboardType: t, autocorrect: false, decoration: InputDecoration(hintText: h)));
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Container(
+                width: 72,
+                height: 72,
+                decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), gradient: const LinearGradient(colors: [Color(0xFF7C3AED), kGreen])),
+                child: const Icon(Icons.chat_bubble_rounded, color: Colors.white, size: 38),
+              ),
+              const SizedBox(height: 12),
+              const Text('Chatly', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 4),
+              Text(signup ? 'Create your profile' : 'Welcome back', style: const TextStyle(color: Colors.white60)),
+              const SizedBox(height: 18),
+              if (signup) f(name, 'Your name'),
+              f(un, 'Username (unique)'),
+              if (signup) f(em, 'Email (for password recovery)', t: TextInputType.emailAddress),
+              f(pin, signup ? 'Password (6-20 characters)' : 'Password', pw: true),
+              if (err.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 8), child: Text(err, style: const TextStyle(color: Color(0xFFFF8A8A)))),
+              SizedBox(
+                width: double.infinity,
+                height: 50,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(backgroundColor: kGreen, foregroundColor: const Color(0xFF063B1F)),
+                  onPressed: busy ? null : go,
+                  child: busy ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)) : Text(signup ? 'Create profile' : 'Login', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                ),
+              ),
+              TextButton(onPressed: () => setState(() { signup = !signup; err = ''; }), child: Text(signup ? 'Already have an account? Login' : 'New here? Create profile')),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+@@@FILE native/lib/chat_screen.dart
+import 'dart:async';
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
+import 'package:firebase_database/firebase_database.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:open_filex/open_filex.dart';
+import 'core.dart';
+import 'main.dart';
+import 'home_screen.dart';
+
+class ChatScreen extends StatefulWidget {
+  final String other, title;
+  const ChatScreen({super.key, required this.other, required this.title});
+  @override
+  State<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends State<ChatScreen> {
+  late final String room;
+  late final DatabaseReference ref;
+  final Map<String, Map<String, dynamic>> msgs = {};
+  final List<StreamSubscription> subs = [];
+  final Set<String> busy = {};
+  final ctl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    room = dmId(Session.uid, widget.other);
+    ref = fdb.ref('rooms/$room/messages');
+    final q = ref.limitToLast(120);
+    subs.add(q.onChildAdded.listen((e) => _put(e.snapshot)));
+    subs.add(q.onChildChanged.listen((e) => _put(e.snapshot)));
+    subs.add(q.onChildRemoved.listen((e) {
+      if (mounted) setState(() => msgs.remove(e.snapshot.key));
+    }));
+  }
+
+  @override
+  void dispose() {
+    for (final s in subs) {
+      s.cancel();
+    }
+    ctl.dispose();
+    super.dispose();
+  }
+
+  void _put(DataSnapshot s) {
+    final key = s.key;
+    if (key == null || !mounted) return;
+    final d = asMap(s.value);
+    final old = msgs[key];
+    if (old != null && old['_gone'] == true) d['_gone'] = true;
+    setState(() => msgs[key] = d);
+    if (d['uid'] != Session.uid) {
+      final seen = asMap(d['seen']);
+      if (!seen.containsKey(Session.cid)) {
+        ref.child('$key/seen/${Session.cid}').set(ServerValue.timestamp);
+        ref.child('$key/delivered/${Session.cid}').set(ServerValue.timestamp);
+      }
+    }
+    _hydrate(key, d);
+  }
+
+  // media: pehle local, warna relay se utaaro -> phone mein save -> server se hatao
+  Future<void> _hydrate(String key, Map<String, dynamic> d) async {
+    if (Media.path(key) != null || busy.contains(key)) return;
+    final data = d['data'];
+    final fname = d['fname'] as String?;
+    try {
+      if (data is String && data.startsWith('data:')) {
+        busy.add(key);
+        await Media.putDataUrl(key, data, fname: fname);
+      } else if (d['mref'] is String && (d['type'] == 'image' || d['type'] == 'file' || d['type'] == 'video' || d['type'] == 'audio' || d['type'] == 'sticker')) {
+        busy.add(key);
+        final rid = d['mref'] as String;
+        final url = await Relay.fetchAndRelease(rid);
+        if (url == null) {
+          if (mounted) setState(() => msgs[key]?['_gone'] = true);
+        } else {
+          final p = await Media.putDataUrl(key, url, fname: fname);
+          if (p != null && d['uid'] != Session.uid) await Relay.release(rid);
+        }
+      }
+    } catch (_) {
+      // network error: agli baar phir try hoga
+    } finally {
+      busy.remove(key);
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> sendText() async {
+    final t = ctl.text.trim();
+    if (t.isEmpty) return;
+    ctl.clear();
+    await ref.push().set({'cid': Session.cid, 'uid': Session.uid, 'name': Session.name, 'text': t, 't': ServerValue.timestamp});
+  }
+
+  Future<void> _sendMedia(String type, List<int> bytes, String mime, String ext, Map<String, Object?> extra) async {
+    final m = ref.push();
+    final key = m.key!;
+    await Media.put(key, bytes, ext);
+    final base = <String, Object?>{'cid': Session.cid, 'uid': Session.uid, 'name': Session.name, 'type': type, ...extra};
+    setState(() => msgs[key] = {...base, 't': null, '_pending': true});
+    try {
+      final rid = await Relay.upload(Media.toDataUrl(bytes, mime), room);
+      await m.set({...base, 'mref': rid, 't': ServerValue.timestamp});
+    } catch (_) {
+      if (mounted) {
+        setState(() => msgs.remove(key));
+        toast(context, 'Send failed (Firebase rules: relay allow karo?)');
+      }
+    }
+  }
+
+  Future<void> pickImage(ImageSource s) async {
+    final x = await ImagePicker().pickImage(source: s, imageQuality: 72, maxWidth: 1280);
+    if (x == null) return;
+    await _sendMedia('image', await x.readAsBytes(), 'image/jpeg', 'jpg', {});
+  }
+
+  Future<void> pickFile() async {
+    final r = await FilePicker.platform.pickFiles(withData: true);
+    final f = r?.files.single;
+    if (f == null || f.bytes == null) return;
+    if (f.size > 5 * 1024 * 1024) {
+      if (mounted) toast(context, '"${f.name}" is too large. Maximum 5 MB.');
+      return;
+    }
+    await _sendMedia('file', f.bytes!, Media.mimeOf(f.name), f.name.contains('.') ? f.name.split('.').last : 'bin', {'fname': f.name, 'fsize': f.size, 'fmime': Media.mimeOf(f.name)});
+  }
+
+  void attach() {
+    showModalBottomSheet(
+      context: context,
+      builder: (_) => SafeArea(
+        child: Wrap(children: [
+          ListTile(leading: const Icon(Icons.photo_library), title: const Text('Gallery'), onTap: () { Navigator.pop(context); pickImage(ImageSource.gallery); }),
+          ListTile(leading: const Icon(Icons.photo_camera), title: const Text('Camera'), onTap: () { Navigator.pop(context); pickImage(ImageSource.camera); }),
+          ListTile(leading: const Icon(Icons.insert_drive_file), title: const Text('File (max 5 MB)'), onTap: () { Navigator.pop(context); pickFile(); }),
+        ]),
+      ),
+    );
+  }
+
+  Widget _tick(Map<String, dynamic> d) {
+    if (d['_pending'] == true) return const Icon(Icons.access_time, size: 13, color: Colors.white54);
+    final seen = asMap(d['seen']), del = asMap(d['delivered']);
+    final mine = seen.keys.any((k) => k != Session.cid) || del.keys.any((k) => k != Session.cid);
+    final blue = seen.keys.any((k) => k != Session.cid);
+    return Icon(mine ? Icons.done_all : Icons.done, size: 15, color: blue ? const Color(0xFF53BDEB) : Colors.white54);
+  }
+
+  Widget _body(String key, Map<String, dynamic> d) {
+    final type = (d['type'] ?? 'text') as String;
+    final path = Media.path(key);
+    final gone = d['_gone'] == true;
+    if (type == 'text' || (d['text'] is String && d['mref'] == null && d['data'] == null && type != 'album')) {
+      return SelectableText((d['text'] ?? '') as String, style: const TextStyle(fontSize: 16));
+    }
+    if (type == 'image' || type == 'sticker') {
+      if (path != null) {
+        return GestureDetector(
+          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(), backgroundColor: Colors.black, body: Center(child: InteractiveViewer(child: Image.file(File(path))))))),
+          child: ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.file(File(path), width: 230, fit: BoxFit.cover, cacheWidth: 600)),
+        );
+      }
+      return Text(gone ? '📷 Photo · ⚠ not available' : '📷 Photo · ⬇ downloading…');
+    }
+    if (type == 'album') return const Text('🖼 Album (web app mein dekho)');
+    final name = (d['fname'] ?? (type == 'video' ? 'Video' : type == 'audio' ? 'Voice message' : 'File')) as String;
+    final icon = type == 'video' ? '🎥' : type == 'audio' ? '🎤' : '📄';
+    return InkWell(
+      onTap: path == null ? null : () => OpenFilex.open(path),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Text('$icon $name${path != null ? '  · tap to open' : gone ? ' · ⚠ not available' : ' · ⬇ downloading…'}'),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final keys = msgs.keys.toList()
+      ..sort((a, b) => ((msgs[b]!['t'] as num?) ?? 9e15).compareTo((msgs[a]!['t'] as num?) ?? 9e15));
+    return Scaffold(
+      appBar: AppBar(title: Row(children: [Avatar(widget.title, size: 36), const SizedBox(width: 10), Expanded(child: Text(widget.title, overflow: TextOverflow.ellipsis))])),
+      body: Column(children: [
+        Expanded(
+          child: ListView.builder(
+            reverse: true,
+            padding: const EdgeInsets.all(10),
+            itemCount: keys.length,
+            itemBuilder: (_, i) {
+              final k = keys[i], d = msgs[k]!, mine = d['uid'] == Session.uid;
+              final t = d['t'];
+              return Align(
+                alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+                child: Container(
+                  margin: const EdgeInsets.symmetric(vertical: 3),
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+                  constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * .78),
+                  decoration: BoxDecoration(color: mine ? const Color(0xFF1B6B47) : kCard, borderRadius: BorderRadius.circular(16)),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.end, mainAxisSize: MainAxisSize.min, children: [
+                    Align(alignment: Alignment.centerLeft, child: _body(k, d)),
+                    const SizedBox(height: 3),
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      Text(t is num ? tmLabel(t.toInt()).split(', ').last : '', style: const TextStyle(fontSize: 11, color: Colors.white54)),
+                      if (mine) ...[const SizedBox(width: 4), _tick(d)],
+                    ]),
+                  ]),
+                ),
+              );
+            },
+          ),
+        ),
+        SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+            child: Row(children: [
+              IconButton(icon: const Icon(Icons.attach_file), onPressed: attach),
+              Expanded(child: TextField(controller: ctl, minLines: 1, maxLines: 5, textCapitalization: TextCapitalization.sentences, decoration: const InputDecoration(hintText: 'Message', contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 10)))),
+              const SizedBox(width: 6),
+              CircleAvatar(backgroundColor: kGreen, child: IconButton(icon: const Icon(Icons.send, color: Color(0xFF063B1F)), onPressed: sendText)),
+            ]),
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+@@@FILE native/lib/core.dart
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'package:crypto/crypto.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_database/firebase_database.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+// Aapke web app wali hi Firebase config (purane users/chats isi se chalenge).
+// Agar login/signup par "API key / app id" wala error aaye to Firebase console mein
+// Android app add karke uska appId yahan paste kar dena.
+const fbOptions = FirebaseOptions(
+  apiKey: 'AIzaSyCfbjJ7eSfncRVmpptqiMI1wVwocZCOneo',
+  appId: '1:514314613198:web:3e13c2c28287b73f3bfb9f',
+  messagingSenderId: '514314613198',
+  projectId: 'mychat-f22a1',
+  authDomain: 'mychat-f22a1.firebaseapp.com',
+  databaseURL: 'https://mychat-f22a1-default-rtdb.firebaseio.com',
+  storageBucket: 'mychat-f22a1.firebasestorage.app',
+);
+
+FirebaseDatabase get fdb => FirebaseDatabase.instance;
+int nowMs() => DateTime.now().millisecondsSinceEpoch;
+String sha256Hex(String s) => sha256.convert(utf8.encode(s)).toString();
+String cleanUn(String v) => v.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+String dmId(String a, String b) {
+  final l = [a, b]..sort();
+  return 'dm_${l[0]}_${l[1]}';
+}
+
+String randStr(int n) {
+  const c = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  final r = Random.secure();
+  return List.generate(n, (_) => c[r.nextInt(c.length)]).join();
+}
+
+Map<String, dynamic> asMap(Object? v) =>
+    v is Map ? Map<String, dynamic>.from(v.map((k, x) => MapEntry(k.toString(), x))) : <String, dynamic>{};
+
+class Session {
+  static String uid = '', un = '', name = '', cid = '';
+  static bool get loggedIn => uid.isNotEmpty;
+  static Future<void> load() async {
+    final p = await SharedPreferences.getInstance();
+    cid = p.getString('cid') ?? '';
+    if (cid.isEmpty) {
+      cid = randStr(8);
+      await p.setString('cid', cid);
+    }
+    final s = p.getString('me');
+    if (s != null) {
+      final m = asMap(jsonDecode(s));
+      uid = m['uid'] ?? '';
+      un = m['un'] ?? '';
+      name = m['name'] ?? '';
+    }
+  }
+
+  static Future<void> save(String u, String n, String nm) async {
+    uid = u;
+    un = n;
+    name = nm;
+    final p = await SharedPreferences.getInstance();
+    await p.setString('me', jsonEncode({'uid': u, 'un': n, 'name': nm}));
+  }
+
+  static Future<void> clear() async {
+    uid = '';
+    un = '';
+    name = '';
+    final p = await SharedPreferences.getInstance();
+    await p.remove('me');
+  }
+}
+
+// Phone par saved media (photo/file/status). Server par sirf kuch der rehta hai.
+class Media {
+  static late Directory dir;
+  static Map<String, String> idx = {};
+  static const _ext = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+    'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/webm': 'webm', 'audio/mp4': 'm4a',
+    'audio/mpeg': 'mp3', 'application/pdf': 'pdf',
+  };
+  static Future<void> init() async {
+    final d = await getApplicationDocumentsDirectory();
+    dir = Directory('${d.path}/media');
+    await dir.create(recursive: true);
+    final p = await SharedPreferences.getInstance();
+    final s = p.getString('mediaIdx');
+    if (s != null) idx = Map<String, String>.from(jsonDecode(s));
+  }
+
+  static Future<void> _save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString('mediaIdx', jsonEncode(idx));
+  }
+
+  static String? path(String key) {
+    final p = idx[key];
+    return (p != null && File(p).existsSync()) ? p : null;
+  }
+
+  static Future<String> put(String key, List<int> bytes, String ext) async {
+    final f = File('${dir.path}/${key.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_')}.$ext');
+    await f.writeAsBytes(bytes);
+    idx[key] = f.path;
+    await _save();
+    return f.path;
+  }
+
+  // web app ka "data:mime;base64,...." format
+  static Future<String?> putDataUrl(String key, String url, {String? fname}) async {
+    try {
+      final i = url.indexOf(',');
+      if (!url.startsWith('data:') || i < 0) return null;
+      final semi = url.indexOf(';');
+      final mime = url.substring(5, semi > 0 && semi < i ? semi : i);
+      var ext = _ext[mime] ?? 'bin';
+      if (fname != null && fname.contains('.')) ext = fname.split('.').last;
+      return await put(key, base64Decode(url.substring(i + 1)), ext);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String toDataUrl(List<int> bytes, String mime) => 'data:$mime;base64,${base64Encode(bytes)}';
+  static String mimeOf(String name) {
+    final e = name.contains('.') ? name.split('.').last.toLowerCase() : '';
+    for (final x in _ext.entries) {
+      if (x.value == e) return x.key;
+    }
+    return 'application/octet-stream';
+  }
+
+  static Future<int> size() async {
+    var n = 0;
+    await for (final f in dir.list()) {
+      if (f is File) n += await f.length();
+    }
+    return n;
+  }
+}
+
+// Relay: bhejne wala upload karta hai, lene wala phone mein save karke server se hata deta hai.
+class Relay {
+  static Future<String> upload(String dataUrl, String room) async {
+    final rid = fdb.ref('relay').push().key!;
+    await fdb.ref('relay/$rid').set({'d': dataUrl, 't': nowMs(), 'r': room, 'u': Session.uid, 'n': 1});
+    await fdb.ref('relayIdx/$rid').set({'t': nowMs(), 'r': room});
+    return rid;
+  }
+
+  // null = server par nahi mila (expire/delete), error = network
+  static Future<String?> fetchAndRelease(String rid) async {
+    final s = await fdb.ref('relay/$rid').get();
+    if (!s.exists) return null;
+    final v = asMap(s.value);
+    final d = v['d'];
+    if (d is! String) return null;
+    return d;
+  }
+
+  static Future<void> release(String rid) async {
+    try {
+      await fdb.ref('relay/$rid').remove();
+      await fdb.ref('relayIdx/$rid').remove();
+    } catch (_) {}
+  }
+}
+
+String tmLabel(int t) {
+  final d = DateTime.fromMillisecondsSinceEpoch(t);
+  final n = DateTime.now();
+  String two(int x) => x < 10 ? '0$x' : '$x';
+  final tm = '${d.hour % 12 == 0 ? 12 : d.hour % 12}:${two(d.minute)} ${d.hour >= 12 ? 'PM' : 'AM'}';
+  if (d.year == n.year && d.month == n.month && d.day == n.day) return 'Today, $tm';
+  final y = n.subtract(const Duration(days: 1));
+  if (d.year == y.year && d.month == y.month && d.day == y.day) return 'Yesterday, $tm';
+  return '${d.day}/${d.month}/${d.year}, $tm';
+}
+
+int clampInt(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
+
+@@@FILE native/lib/home_screen.dart
+import 'package:flutter/material.dart';
+import 'core.dart';
+import 'main.dart';
+import 'chat_screen.dart';
+import 'status_screen.dart';
+import 'settings_screen.dart';
+
+void toast(BuildContext c, String t) =>
+    ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(t), duration: const Duration(seconds: 2)));
+
+class HomeScreen extends StatefulWidget {
+  final VoidCallback onLogout;
+  const HomeScreen({super.key, required this.onLogout});
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  int tab = 0;
+  @override
+  Widget build(BuildContext context) {
+    final titles = ['Chatly', 'Status', 'Settings'];
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(titles[tab], style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 22)),
+        actions: [
+          PopupMenuButton<String>(
+            onSelected: (v) {
+              if (v == 'add') addContact(context);
+              if (v == 'status') setState(() => tab = 1);
+              if (v == 'set') setState(() => tab = 2);
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'add', child: Text('➕ Add contact')),
+              PopupMenuItem(value: 'status', child: Text('📷 Status')),
+              PopupMenuItem(value: 'set', child: Text('⚙️ Settings')),
+            ],
+          ),
+        ],
+      ),
+      body: IndexedStack(index: tab, children: [
+        const ChatsTab(),
+        StatusTab(active: tab == 1),
+        SettingsScreen(onLogout: widget.onLogout),
+      ]),
+      floatingActionButton: tab == 0
+          ? FloatingActionButton(backgroundColor: kGreen, foregroundColor: const Color(0xFF063B1F), onPressed: () => addContact(context), child: const Icon(Icons.person_add_alt_1))
+          : null,
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: tab,
+        onDestinationSelected: (i) => setState(() => tab = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.chat_bubble_outline), selectedIcon: Icon(Icons.chat_bubble), label: 'Chats'),
+          NavigationDestination(icon: Icon(Icons.donut_large_outlined), selectedIcon: Icon(Icons.donut_large), label: 'Status'),
+          NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings), label: 'Settings'),
+        ],
+      ),
+    );
+  }
+}
+
+Future<void> addContact(BuildContext context) async {
+  final c = TextEditingController();
+  final un = await showDialog<String>(
+    context: context,
+    builder: (_) => AlertDialog(
+      title: const Text('Add contact'),
+      content: TextField(controller: c, autofocus: true, decoration: const InputDecoration(hintText: 'Their username')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(context, cleanUn(c.text)), child: const Text('Send request')),
+      ],
+    ),
+  );
+  if (un == null || un.isEmpty) return;
+  try {
+    final s = await fdb.ref('rooms/_n/$un').get();
+    if (!s.exists) {
+      if (context.mounted) toast(context, 'User not found');
+      return;
+    }
+    final v = asMap(s.value);
+    final other = v['uid'] as String;
+    if (other == Session.uid) {
+      if (context.mounted) toast(context, 'Ye aap khud ho 🙂');
+      return;
+    }
+    final t = nowMs();
+    await fdb.ref().update({
+      'rooms/_con/${Session.uid}/$other': {'un': un, 'name': v['name'] ?? un, 'st': 'sent', 't': t},
+      'rooms/_con/$other/${Session.uid}': {'un': Session.un, 'name': Session.name, 'st': 'req', 't': t},
+    });
+    if (context.mounted) toast(context, 'Request sent');
+  } catch (_) {
+    if (context.mounted) toast(context, 'Could not send. Check your connection.');
+  }
+}
+
+class ChatsTab extends StatelessWidget {
+  const ChatsTab({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder(
+      stream: fdb.ref('rooms/_con/${Session.uid}').onValue,
+      builder: (context, snap) {
+        final m = asMap(snap.data?.snapshot.value);
+        final list = m.entries.map((e) => MapEntry(e.key, asMap(e.value))).toList()
+          ..sort((a, b) {
+            int rank(Map x) => x['st'] == 'req' ? 0 : 1;
+            final r = rank(a.value).compareTo(rank(b.value));
+            return r != 0 ? r : ((b.value['t'] as num?) ?? 0).compareTo((a.value['t'] as num?) ?? 0);
+          });
+        if (list.isEmpty) {
+          return const Center(child: Padding(padding: EdgeInsets.all(30), child: Text('Abhi koi chat nahi.\nNeeche ➕ se username daal kar contact add karo.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white60, height: 1.5))));
+        }
+        return ListView.builder(
+          itemCount: list.length,
+          itemBuilder: (_, i) {
+            final k = list[i].key, c = list[i].value, name = (c['name'] ?? 'Guest') as String;
+            final st = c['st'];
+            if (st == 'req') {
+              return ListTile(
+                leading: Avatar(name),
+                title: Text(name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: const Text('Wants to chat with you'),
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  IconButton(icon: const Icon(Icons.check_circle, color: kGreen), onPressed: () => fdb.ref().update({'rooms/_con/${Session.uid}/$k/st': 'ok', 'rooms/_con/$k/${Session.uid}/st': 'ok'})),
+                  IconButton(icon: const Icon(Icons.cancel, color: Colors.redAccent), onPressed: () => fdb.ref().update({'rooms/_con/${Session.uid}/$k': null, 'rooms/_con/$k/${Session.uid}': null})),
+                ]),
+              );
+            }
+            return ListTile(
+              leading: Avatar(name),
+              title: Text(name, style: const TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: Text(st == 'ok' ? '@${c['un'] ?? ''}' : 'Request sent · waiting', style: const TextStyle(color: Colors.white54)),
+              onTap: st == 'ok' ? () => Navigator.push(context, MaterialPageRoute(builder: (_) => ChatScreen(other: k, title: name))) : null,
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+@@@FILE native/lib/main.dart
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/material.dart';
+import 'core.dart';
+import 'auth_screen.dart';
+import 'home_screen.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: fbOptions);
+  try {
+    fdb.setPersistenceEnabled(true);
+    fdb.setPersistenceCacheSizeBytes(40 * 1024 * 1024);
+  } catch (_) {}
+  await Session.load();
+  await Media.init();
+  runApp(const ChatlyApp());
+}
+
+const kGreen = Color(0xFF25D366);
+const kBg = Color(0xFF14131F);
+const kCard = Color(0xFF1F1D2E);
+
+class ChatlyApp extends StatefulWidget {
+  const ChatlyApp({super.key});
+  @override
+  State<ChatlyApp> createState() => _ChatlyAppState();
+}
+
+class _ChatlyAppState extends State<ChatlyApp> {
+  bool _in = Session.loggedIn;
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Chatly',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        brightness: Brightness.dark,
+        useMaterial3: true,
+        scaffoldBackgroundColor: kBg,
+        colorScheme: ColorScheme.fromSeed(seedColor: kGreen, brightness: Brightness.dark, surface: kBg),
+        appBarTheme: const AppBarTheme(backgroundColor: kBg, elevation: 0, centerTitle: false),
+        navigationBarTheme: NavigationBarThemeData(backgroundColor: kCard, indicatorColor: kGreen.withOpacity(.28)),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: kCard,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+        ),
+      ),
+      home: _in
+          ? HomeScreen(onLogout: () async {
+              await Session.clear();
+              setState(() => _in = false);
+            })
+          : AuthScreen(onDone: () => setState(() => _in = true)),
+    );
+  }
+}
+
+// chhota initial avatar
+class Avatar extends StatelessWidget {
+  final String name;
+  final double size;
+  const Avatar(this.name, {super.key, this.size = 44});
+  @override
+  Widget build(BuildContext context) {
+    var h = 0;
+    for (final c in name.runes) {
+      h = (h * 31 + c) & 0x7fffffff;
+    }
+    const pal = [
+      [Color(0xFF7C3AED), Color(0xFF25D366)], [Color(0xFFE0457B), Color(0xFFE8801F)],
+      [Color(0xFF2F7DE1), Color(0xFF0F9AA8)], [Color(0xFFD9423E), Color(0xFF7C3AED)],
+    ];
+    final g = pal[h % pal.length];
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(shape: BoxShape.circle, gradient: LinearGradient(colors: g)),
+      child: Text(name.isEmpty ? '?' : String.fromCharCode(name.runes.first).toUpperCase(),
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: size * .42)),
+    );
+  }
+}
+
+@@@FILE native/lib/settings_screen.dart
+import 'package:flutter/material.dart';
+import 'core.dart';
+import 'main.dart';
+
+class SettingsScreen extends StatelessWidget {
+  final VoidCallback onLogout;
+  const SettingsScreen({super.key, required this.onLogout});
+
+  String _mb(int n) => n < 1048576 ? '${(n / 1024).toStringAsFixed(0)} KB' : '${(n / 1048576).toStringAsFixed(1)} MB';
+
+  @override
+  Widget build(BuildContext context) {
+    Widget row(IconData ic, String t, String s, VoidCallback f, {Color? c}) => ListTile(
+          leading: CircleAvatar(backgroundColor: kCard, child: Icon(ic, color: c ?? Colors.white70)),
+          title: Text(t, style: TextStyle(fontWeight: FontWeight.w600, color: c)),
+          subtitle: s.isEmpty ? null : Text(s, style: const TextStyle(color: Colors.white54)),
+          onTap: f,
+        );
+    return ListView(children: [
+      ListTile(
+        contentPadding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+        leading: Avatar(Session.name, size: 60),
+        title: Text(Session.name, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
+        subtitle: Text('@${Session.un}', style: const TextStyle(color: Colors.white54)),
+      ),
+      const Divider(height: 1),
+      row(Icons.storage, 'Storage and data', 'Media is saved on this phone', () async {
+        final n = await Media.size();
+        if (!context.mounted) return;
+        showDialog(context: context, builder: (c) => AlertDialog(title: const Text('💾 Storage'), content: Text('Chatly is using ${_mb(n)} on this phone.\nPhotos aur files sirf yahin save hoti hain — server par kuch der ke baad delete ho jati hain.'), actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('OK'))]));
+      }),
+      row(Icons.info_outline, 'Help & About', 'Chatly native build 13', () {
+        showDialog(context: context, builder: (c) => AlertDialog(title: const Text('Chatly · native build'), content: const Text('Chats, photos, files, status.\nPurane web app wale users aur chats isi database par chalte hain.'), actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('OK'))]));
+      }),
+      row(Icons.logout, 'Log out', '', () {
+        showDialog(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: const Text('Logout?'),
+            content: const Text('Dobara login ke liye username aur password chahiye hoga.'),
+            actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')), FilledButton(onPressed: () { Navigator.pop(c); onLogout(); }, child: const Text('Logout'))],
+          ),
+        );
+      }, c: const Color(0xFFFF6B6B)),
+    ]);
+  }
+}
+
+@@@FILE native/lib/status_screen.dart
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'core.dart';
+import 'main.dart';
+import 'home_screen.dart';
+
+const _day = 24 * 3600 * 1000;
+const _bgs = [Color(0xFF128C7E), Color(0xFF7C3AED), Color(0xFFE0457B), Color(0xFF2F7DE1), Color(0xFFE8801F), Color(0xFF0F9AA8), Color(0xFFD9423E), Color(0xFF3B3F58)];
+String _hex(Color c) => '#${(c.value & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
+Color _fromHex(String? h) {
+  try {
+    return Color(int.parse('FF${(h ?? '#128c7e').replaceAll('#', '')}', radix: 16));
+  } catch (_) {
+    return _bgs[0];
+  }
+}
+
+class StItem {
+  final String id;
+  final Map<String, dynamic> d;
+  StItem(this.id, this.d);
+  int get t => ((d['t'] as num?) ?? 0).toInt();
+}
+
+class StatusTab extends StatefulWidget {
+  final bool active;
+  const StatusTab({super.key, required this.active});
+  @override
+  State<StatusTab> createState() => _StatusTabState();
+}
+
+class _StatusTabState extends State<StatusTab> {
+  List<StItem> mine = [];
+  final Map<String, List<StItem>> others = {};
+  final Map<String, String> names = {};
+  Set<String> seen = {};
+  bool loading = false;
+  bool _loadedOnce = false;
+
+  @override
+  void didUpdateWidget(StatusTab o) {
+    super.didUpdateWidget(o);
+    if (widget.active && (!_loadedOnce || !o.active)) load();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) load();
+  }
+
+  List<StItem> _parse(Object? v) {
+    final m = asMap(v), out = <StItem>[];
+    m.forEach((k, x) {
+      final d = asMap(x);
+      if (d['t'] is num) out.add(StItem(k, d));
+    });
+    out.sort((a, b) => a.t.compareTo(b.t));
+    return out;
+  }
+
+  Future<void> load() async {
+    if (loading) return;
+    loading = true;
+    _loadedOnce = true;
+    try {
+      final p = await SharedPreferences.getInstance();
+      seen = (p.getStringList('stseen') ?? []).toSet();
+      final gc = <String, Object?>{};
+      final mine0 = _parse((await fdb.ref('status/${Session.uid}').get()).value);
+      mine = mine0.where((x) => nowMs() - x.t < _day).toList();
+      for (final x in mine0) {
+        if (nowMs() - x.t >= _day) {
+          gc['status/${Session.uid}/${x.id}'] = null;
+          gc['statusData/${Session.uid}/${x.id}'] = null;
+        }
+      }
+      final con = asMap((await fdb.ref('rooms/_con/${Session.uid}').get()).value);
+      final ks = con.keys.where((k) => asMap(con[k])['st'] == 'ok').toList();
+      final res = await Future.wait(ks.map((k) async {
+        try {
+          return MapEntry(k, _parse((await fdb.ref('status/$k').get()).value));
+        } catch (_) {
+          return MapEntry(k, <StItem>[]);
+        }
+      }));
+      others.clear();
+      for (final e in res) {
+        names[e.key] = (asMap(con[e.key])['name'] ?? 'Guest') as String;
+        final alive = e.value.where((x) => nowMs() - x.t < _day).toList();
+        for (final x in e.value) {
+          if (nowMs() - x.t > _day + 3600000) {
+            gc['status/${e.key}/${x.id}'] = null;
+            gc['statusData/${e.key}/${x.id}'] = null;
+          }
+        }
+        if (alive.isNotEmpty) others[e.key] = alive;
+      }
+      if (gc.isNotEmpty) fdb.ref().update(gc).catchError((_) {});
+    } catch (_) {}
+    loading = false;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> markSeen(String id) async {
+    seen.add(id);
+    final p = await SharedPreferences.getInstance();
+    final l = seen.toList();
+    await p.setStringList('stseen', l.length > 400 ? l.sublist(l.length - 400) : l);
+  }
+
+  void open(String owner, List<StItem> items, int start) async {
+    await Navigator.push(context, MaterialPageRoute(fullscreenDialog: true, builder: (_) => StatusViewer(owner: owner, name: owner == Session.uid ? 'My status' : (names[owner] ?? 'Guest'), items: items, start: start, onSeen: markSeen)));
+    if (mounted) {
+      setState(() {});
+      load();
+    }
+  }
+
+  Future<void> addText() async {
+    final tc = TextEditingController();
+    var bg = _bgs[0];
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => StatefulBuilder(builder: (c, set) => AlertDialog(
+        title: const Text('✏️ Text status'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(
+            decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(14)),
+            padding: const EdgeInsets.all(14),
+            child: TextField(controller: tc, maxLength: 300, maxLines: 5, minLines: 3, textAlign: TextAlign.center, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700), decoration: const InputDecoration(hintText: 'Type a status', filled: false, counterText: '')),
+          ),
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, children: [for (final b in _bgs) GestureDetector(onTap: () => set(() => bg = b), child: CircleAvatar(radius: 14, backgroundColor: b, child: bg == b ? const Icon(Icons.check, size: 16, color: Colors.white) : null))]),
+        ]),
+        actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Post'))],
+      )),
+    );
+    if (ok != true || tc.text.trim().isEmpty) return;
+    final id = fdb.ref('status/${Session.uid}').push().key!;
+    final d = {'t': nowMs(), 'ty': 'text', 'tx': tc.text.trim(), 'bg': _hex(bg)};
+    await fdb.ref('status/${Session.uid}/$id').set(d);
+    if (mounted) toast(context, 'Status posted ✓');
+    load();
+  }
+
+  Future<void> addPhoto() async {
+    final x = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 65, maxWidth: 1080);
+    if (x == null) return;
+    final bytes = await x.readAsBytes();
+    final id = fdb.ref('status/${Session.uid}').push().key!;
+    try {
+      await fdb.ref().update({
+        'statusData/${Session.uid}/$id': Media.toDataUrl(bytes, 'image/jpeg'),
+        'status/${Session.uid}/$id': {'t': nowMs(), 'ty': 'image'},
+      });
+      if (mounted) toast(context, 'Status posted ✓');
+      load();
+    } catch (_) {
+      if (mounted) toast(context, 'Could not post (Firebase rules: status/statusData allow karo)');
+    }
+  }
+
+  void addMenu() => showModalBottomSheet(
+        context: context,
+        builder: (_) => SafeArea(
+          child: Wrap(children: [
+            ListTile(leading: const Icon(Icons.edit), title: const Text('Text status'), onTap: () { Navigator.pop(context); addText(); }),
+            ListTile(leading: const Icon(Icons.image), title: const Text('Photo status'), onTap: () { Navigator.pop(context); addPhoto(); }),
+          ]),
+        ),
+      );
+
+  Widget ring(String name, bool unseen, {bool none = false}) => Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(shape: BoxShape.circle, gradient: none ? null : LinearGradient(colors: unseen ? [kGreen, const Color(0xFF7C3AED)] : [Colors.white24, Colors.white24])),
+        child: Container(padding: const EdgeInsets.all(2), decoration: const BoxDecoration(shape: BoxShape.circle, color: kBg), child: Avatar(name, size: 46)),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    bool unseen(List<StItem> l) => l.any((x) => !seen.contains(x.id));
+    final ks = others.keys.toList()..sort((a, b) => others[b]!.last.t.compareTo(others[a]!.last.t));
+    final un = ks.where((k) => unseen(others[k]!)).toList(), sn = ks.where((k) => !unseen(others[k]!)).toList();
+    Widget row(String k, bool u) {
+      final l = others[k]!;
+      return ListTile(
+        leading: ring(names[k] ?? '?', u),
+        title: Text(names[k] ?? 'Guest', style: const TextStyle(fontWeight: FontWeight.w700)),
+        subtitle: Text(tmLabel(l.last.t), style: const TextStyle(color: Colors.white54)),
+        onTap: () => open(k, l, u ? clampInt(l.indexWhere((x) => !seen.contains(x.id)), 0, l.length - 1) : 0),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: load,
+      child: ListView(children: [
+        ListTile(
+          leading: Stack(clipBehavior: Clip.none, children: [
+            ring(Session.name, mine.isNotEmpty, none: mine.isEmpty),
+            if (mine.isEmpty) const Positioned(right: -2, bottom: -2, child: CircleAvatar(radius: 10, backgroundColor: kGreen, child: Icon(Icons.add, size: 14, color: Color(0xFF063B1F)))),
+          ]),
+          title: const Text('My status', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: Text(mine.isEmpty ? 'Tap to add status update' : '${mine.length} update${mine.length > 1 ? 's' : ''} · ${tmLabel(mine.last.t)}', style: const TextStyle(color: Colors.white54)),
+          trailing: IconButton(icon: const Icon(Icons.add_circle_outline), onPressed: addMenu),
+          onTap: mine.isEmpty ? addMenu : () => open(Session.uid, mine, 0),
+        ),
+        if (un.isNotEmpty) const Padding(padding: EdgeInsets.fromLTRB(16, 12, 16, 4), child: Text('Recent updates', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.w700))),
+        for (final k in un) row(k, true),
+        if (sn.isNotEmpty) const Padding(padding: EdgeInsets.fromLTRB(16, 12, 16, 4), child: Text('Viewed updates', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.w700))),
+        for (final k in sn) row(k, false),
+        if (un.isEmpty && sn.isEmpty) const Padding(padding: EdgeInsets.all(40), child: Text('Abhi koi status nahi.\nJin se aap chat karte ho unke status yahan dikhenge.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white54, height: 1.5))),
+      ]),
+    );
+  }
+}
+
+class StatusViewer extends StatefulWidget {
+  final String owner, name;
+  final List<StItem> items;
+  final int start;
+  final Future<void> Function(String) onSeen;
+  const StatusViewer({super.key, required this.owner, required this.name, required this.items, required this.start, required this.onSeen});
+  @override
+  State<StatusViewer> createState() => _StatusViewerState();
+}
+
+class _StatusViewerState extends State<StatusViewer> {
+  static final Map<String, List<int>> _img = {};
+  late List<StItem> items;
+  int i = 0, el = 0, dur = 5000;
+  bool paused = false, loadingImg = false, noImg = false;
+  Timer? tm;
+
+  bool get mine => widget.owner == Session.uid;
+
+  @override
+  void initState() {
+    super.initState();
+    items = List.of(widget.items);
+    i = clampInt(widget.start, 0, items.length - 1);
+    show();
+  }
+
+  @override
+  void dispose() {
+    tm?.cancel();
+    super.dispose();
+  }
+
+  Future<void> show() async {
+    tm?.cancel();
+    el = 0;
+    noImg = false;
+    if (items.isEmpty) return Navigator.pop(context);
+    final it = items[i];
+    widget.onSeen(it.id);
+    if (!mine) fdb.ref('status/${widget.owner}/${it.id}/v/${Session.uid}').set(nowMs()).catchError((_) {});
+    if (it.d['ty'] == 'text') {
+      dur = clampInt(3500 + ((it.d['tx'] ?? '') as String).length * 45, 3500, 10000);
+      setState(() => loadingImg = false);
+      run();
+    } else {
+      dur = 6500;
+      if (!_img.containsKey(it.id)) {
+        setState(() => loadingImg = true);
+        try {
+          final v = (await fdb.ref('statusData/${widget.owner}/${it.id}').get()).value;
+          if (v is String && v.contains(',')) _img[it.id] = base64Decode(v.substring(v.indexOf(',') + 1));
+        } catch (_) {}
+      }
+      if (!mounted || items[i] != it) return;
+      noImg = !_img.containsKey(it.id);
+      setState(() => loadingImg = false);
+      run();
+    }
+  }
+
+  void run() {
+    tm?.cancel();
+    tm = Timer.periodic(const Duration(milliseconds: 60), (_) {
+      if (paused || !mounted) return;
+      setState(() => el += 60);
+      if (el >= dur) next();
+    });
+  }
+
+  void next() {
+    if (i < items.length - 1) {
+      i++;
+      show();
+    } else {
+      tm?.cancel();
+      Navigator.pop(context);
+    }
+  }
+
+  void prev() {
+    if (i > 0) {
+      i--;
+      show();
+    } else {
+      setState(() => el = 0);
+    }
+  }
+
+  Future<void> del() async {
+    paused = true;
+    final it = items[i];
+    final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(title: const Text('Delete status?'), content: const Text('Ye status sab ke liye hat jayega.'), actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Delete'))]));
+    paused = false;
+    if (ok != true) return;
+    await fdb.ref().update({'status/${Session.uid}/${it.id}': null, 'statusData/${Session.uid}/${it.id}': null});
+    items.removeAt(i);
+    if (items.isEmpty) {
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+    if (i >= items.length) i = items.length - 1;
+    show();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (items.isEmpty) return const Scaffold();
+    final it = items[i], d = it.d, isText = d['ty'] == 'text';
+    final views = mine ? asMap(d['v']).length : 0;
+    return Scaffold(
+      backgroundColor: isText ? _fromHex(d['bg'] as String?) : Colors.black,
+      body: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapUp: (t) => t.localPosition.dx < MediaQuery.of(context).size.width * .33 ? prev() : next(),
+        onLongPressStart: (_) => paused = true,
+        onLongPressEnd: (_) => paused = false,
+        child: Stack(children: [
+          Positioned.fill(
+            child: Center(
+              child: isText
+                  ? Padding(padding: const EdgeInsets.all(30), child: Text((d['tx'] ?? '') as String, textAlign: TextAlign.center, style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w700, height: 1.3)))
+                  : loadingImg
+                      ? const CircularProgressIndicator()
+                      : noImg
+                          ? const Text('⚠ Not available')
+                          : Image.memory(Uint8List.fromList(_img[it.id]!), fit: BoxFit.contain),
+            ),
+          ),
+          SafeArea(
+            child: Column(children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
+                child: Row(children: [
+                  for (var k = 0; k < items.length; k++)
+                    Expanded(child: Container(margin: const EdgeInsets.symmetric(horizontal: 2), height: 3, child: ClipRRect(borderRadius: BorderRadius.circular(2), child: LinearProgressIndicator(value: k < i ? 1 : k == i ? (el / dur).clamp(0, 1).toDouble() : 0, backgroundColor: Colors.white30, valueColor: const AlwaysStoppedAnimation(Colors.white))))),
+                ]),
+              ),
+              ListTile(
+                leading: Avatar(widget.name, size: 38),
+                title: Text(widget.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: Text(tmLabel(it.t), style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  if (mine) IconButton(icon: const Icon(Icons.delete_outline), onPressed: del),
+                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(context)),
+                ]),
+              ),
+            ]),
+          ),
+          if (mine) Positioned(left: 0, right: 0, bottom: 20, child: SafeArea(child: Center(child: Chip(label: Text('👁 $views'))))),
+        ]),
+      ),
+    );
+  }
+}
