@@ -12,16 +12,25 @@ jobs:
         with: { channel: stable, cache: true }
       - name: Bundle se Flutter project banao
         run: |
-          python3 - <<'PY'
+          ls -la
+          B=$(find . -maxdepth 2 -iname 'chatly_bundle*' -not -path './.git/*' | head -1)
+          echo "Bundle file: $B"
+          [ -n "$B" ] || { echo "ERROR: chatly_bundle.txt repo mein nahi mili. Dobara upload karo."; exit 1; }
+          BUNDLE="$B" python3 - <<'PY'
           import re,os
-          t=open('chatly_bundle.txt',encoding='utf-8').read()
+          t=open(os.environ['BUNDLE'],encoding='utf-8-sig',errors='replace').read().replace('\r\n','\n')
+          print('bundle size:',len(t))
           parts=re.split(r'^@@@FILE (.+)$',t,flags=re.M)
+          n=0
           for i in range(1,len(parts),2):
               p=parts[i].strip(); c=parts[i+1].lstrip('\n')
               os.makedirs(os.path.dirname(p) or '.',exist_ok=True)
               open(p,'w',encoding='utf-8').write(c)
-              print('wrote',p)
+              print('wrote',p,len(c)); n+=1
+          if n==0:
+              print('ERROR: bundle mein @@@FILE markers nahi mile. Pehli 200 chars:'); print(t[:200]); raise SystemExit(1)
           PY
+          ls -la native native/lib
       - name: Android project generate + settings
         working-directory: native
         run: |
@@ -33,6 +42,20 @@ jobs:
             [ -f $G ] && sed -i -E 's/minSdk(Version)?( =)? ?flutter\.minSdkVersion/minSdk\1\2 23/' $G || true
           done
           grep -n "minSdk" android/app/build.gradle* || true
+      - name: Plugins ka compileSdk fix (init script)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/compilesdk.gradle <<'GRADLE'
+          allprojects { p ->
+            p.afterEvaluate {
+              def a = p.extensions.findByName('android')
+              if (a != null && p.name != 'app') {
+                try { a.compileSdk = 36 } catch (Throwable t) { try { a.compileSdkVersion(36) } catch (Throwable t2) {} }
+              }
+            }
+          }
+          GRADLE
+          cat ~/.gradle/init.d/compilesdk.gradle
       - name: Build release APK
         working-directory: native
         run: |
