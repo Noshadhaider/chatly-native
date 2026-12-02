@@ -33,7 +33,12 @@ jobs:
           BUNDLE="$B" python3 - <<'PY'
           import re,os
           t=open(os.environ['BUNDLE'],encoding='utf-8-sig',errors='replace').read().replace('\r\n','\n')
-          print('bundle size:',len(t))
+          print('bundle size:',len(t),'bytes')
+          if not t.rstrip().endswith('@@@END'):
+              print('ERROR: chatly_bundle.txt ADHOORI ya PURANI hai (end marker @@@END nahi mila).')
+              print('Naya chatly_bundle.txt "Upload files" se upload karo (copy-paste mat karo).')
+              raise SystemExit(1)
+          t=t.rstrip()[:-len('@@@END')]
           parts=re.split(r'^@@@FILE (.+)$',t,flags=re.M)
           n=0
           for i in range(1,len(parts),2):
@@ -41,8 +46,12 @@ jobs:
               os.makedirs(os.path.dirname(p) or '.',exist_ok=True)
               open(p,'w',encoding='utf-8').write(c)
               print('wrote',p,len(c)); n+=1
-          if n==0:
-              print('ERROR: bundle mein @@@FILE markers nahi mile'); raise SystemExit(1)
+          need=['native/lib/main.dart','native/lib/status_screen.dart','native/lib/chat_screen.dart','native/pubspec.yaml']
+          miss=[x for x in need if not os.path.exists(x)]
+          if n<9 or miss:
+              print('ERROR: files kam hain. mile:',n,'missing:',miss); raise SystemExit(1)
+          if '_MyHomePageState' in open('native/lib/main.dart',encoding='utf-8').read():
+              print('ERROR: main.dart abhi bhi Flutter template hai'); raise SystemExit(1)
           PY
           rm -rf native/test native/analysis_options.yaml
           echo ---- main.dart head ----
@@ -75,4 +84,3 @@ jobs:
         with:
           name: Chatly-Native-APK
           path: native/build/app/outputs/flutter-apk/app-release.apk
-          
