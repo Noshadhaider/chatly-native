@@ -10,12 +10,26 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
-      - name: Bundle se Flutter project banao
+
+      - name: Android project generate (pehle)
+        run: |
+          mkdir -p native
+          cd native
+          flutter create --platforms=android --org com.chatly --project-name chatly .
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q 'permission.INTERNET' $M || sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.CAMERA"/>\n    <application|' $M
+          sed -i 's|android:label="[^"]*"|android:label="Chatly"|' $M
+          for G in android/app/build.gradle android/app/build.gradle.kts; do
+            [ -f $G ] && sed -i -E 's/minSdk(Version)?( =)? ?flutter\.minSdkVersion/minSdk\1\2 23/' $G || true
+          done
+          grep -n "minSdk" android/app/build.gradle* || true
+
+      - name: Chatly ka code bundle se daalo (template ko overwrite karta hai)
         run: |
           ls -la
           B=$(find . -maxdepth 2 -iname 'chatly_bundle*' -not -path './.git/*' | head -1)
           echo "Bundle file: $B"
-          [ -n "$B" ] || { echo "ERROR: chatly_bundle.txt repo mein nahi mili. Dobara upload karo."; exit 1; }
+          [ -n "$B" ] || { echo "ERROR: chatly_bundle.txt repo mein nahi mili."; exit 1; }
           BUNDLE="$B" python3 - <<'PY'
           import re,os
           t=open(os.environ['BUNDLE'],encoding='utf-8-sig',errors='replace').read().replace('\r\n','\n')
@@ -28,20 +42,12 @@ jobs:
               open(p,'w',encoding='utf-8').write(c)
               print('wrote',p,len(c)); n+=1
           if n==0:
-              print('ERROR: bundle mein @@@FILE markers nahi mile. Pehli 200 chars:'); print(t[:200]); raise SystemExit(1)
+              print('ERROR: bundle mein @@@FILE markers nahi mile'); raise SystemExit(1)
           PY
-          ls -la native native/lib
-      - name: Android project generate + settings
-        working-directory: native
-        run: |
-          flutter create --platforms=android --org com.chatly --project-name chatly .
-          M=android/app/src/main/AndroidManifest.xml
-          grep -q 'permission.INTERNET' $M || sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.CAMERA"/>\n    <application|' $M
-          sed -i 's|android:label="[^"]*"|android:label="Chatly"|' $M
-          for G in android/app/build.gradle android/app/build.gradle.kts; do
-            [ -f $G ] && sed -i -E 's/minSdk(Version)?( =)? ?flutter\.minSdkVersion/minSdk\1\2 23/' $G || true
-          done
-          grep -n "minSdk" android/app/build.gradle* || true
+          rm -rf native/test native/analysis_options.yaml
+          echo ---- main.dart head ----
+          head -5 native/lib/main.dart
+
       - name: Plugins ka compileSdk fix (init script)
         run: |
           mkdir -p ~/.gradle/init.d
@@ -58,12 +64,12 @@ jobs:
             }
           }
           GRADLE
-          cat ~/.gradle/init.d/compilesdk.gradle
+
       - name: Build release APK
         working-directory: native
         run: |
           flutter pub get
-          flutter analyze || true
+          flutter analyze --no-fatal-infos --no-fatal-warnings || true
           flutter build apk --release --no-tree-shake-icons
       - uses: actions/upload-artifact@v4
         with:
