@@ -48,7 +48,7 @@ jobs:
               print('wrote',p,len(c)); n+=1
           need=['native/lib/main.dart','native/lib/status_screen.dart','native/lib/chat_screen.dart','native/pubspec.yaml']
           miss=[x for x in need if not os.path.exists(x)]
-          if n<9 or miss:
+          if n<10 or miss:
               print('ERROR: files kam hain. mile:',n,'missing:',miss); raise SystemExit(1)
           if '_MyHomePageState' in open('native/lib/main.dart',encoding='utf-8').read():
               print('ERROR: main.dart abhi bhi Flutter template hai'); raise SystemExit(1)
