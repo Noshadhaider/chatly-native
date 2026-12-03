@@ -447,6 +447,7 @@ class _ChatScreenState extends State<ChatScreen> {
       builder: (_) => SafeArea(
         child: Wrap(children: [
           item('↩️ Reply', () => _startReply(key, d)),
+          if ((d['type'] == 'image' || d['type'] == 'sticker') && Media.path(key) != null) item('⭐ Save as sticker', () => _saveAsSticker(key)),
           if (isText) item('📋 Copy', () => Clipboard.setData(ClipboardData(text: d['text'] as String))),
           if (canEdit) item('✏️ Edit', () => _startEdit(key, d)),
           item('🗑 Delete for me', () {
@@ -558,31 +559,128 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void emojiPicker() {
     const em = ['😀','😁','😂','🤣','😊','😍','😘','😎','🤔','😴','😭','😡','🥰','😇','🤗','😏','😜','🤩','🥳','😅','😉','🙂','🙃','😋','😤','😱','🥺','🤤','😈','💀','👍','👎','👏','🙏','💪','🤝','✌️','🤞','👌','🙌','👀','🔥','💯','✨','🎉','❤️','🧡','💛','💚','💙','💜','🖤','💔','💕','😮‍💨','🤧','🥵','🥶','🤭','🫶','🌹','🍕','🍔','☕','🎂','⚽','🎮','🚀','🌙','☀️','🌈','💸','📸'];
+    var tab = 0;
     showModalBottomSheet(
       context: context,
-      builder: (_) => SafeArea(
-        child: SizedBox(
-          height: 300,
-          child: GridView.count(
-            crossAxisCount: 8,
-            padding: const EdgeInsets.all(10),
-            children: [
-              for (final e in em)
-                InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: () {
-                    final sel = ctl.selection;
-                    final t = ctl.text, i = sel.isValid ? sel.start : t.length;
-                    ctl.value = TextEditingValue(text: t.substring(0, i) + e + t.substring(i), selection: TextSelection.collapsed(offset: i + e.length));
-                    _typing();
-                  },
-                  child: Center(child: Text(e, style: const TextStyle(fontSize: 28))),
+      isScrollControlled: true,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, set) {
+          Widget tabBtn(int i, String label) => Expanded(
+                child: GestureDetector(
+                  onTap: () => set(() => tab = i),
+                  child: Container(padding: const EdgeInsets.symmetric(vertical: 10), alignment: Alignment.center, decoration: BoxDecoration(border: Border(bottom: BorderSide(color: tab == i ? accentOf(context) : Colors.transparent, width: 3))), child: Text(label, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: tab == i ? Colors.white : kSub))),
                 ),
-            ],
-          ),
-        ),
+              );
+          return SafeArea(
+            child: SizedBox(
+              height: 380,
+              child: Column(children: [
+                Row(children: [tabBtn(0, '😊 Emoji'), tabBtn(1, '⭐ Stickers')]),
+                Expanded(
+                  child: tab == 0
+                      ? GridView.count(
+                          crossAxisCount: 8,
+                          padding: const EdgeInsets.all(10),
+                          children: [
+                            for (final e in em)
+                              InkWell(
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: () {
+                                  final sel = ctl.selection;
+                                  final t = ctl.text, i = sel.isValid ? sel.start : t.length;
+                                  ctl.value = TextEditingValue(text: t.substring(0, i) + e + t.substring(i), selection: TextSelection.collapsed(offset: i + e.length));
+                                  _typing();
+                                },
+                                child: Center(child: Text(e, style: const TextStyle(fontSize: 28))),
+                              ),
+                          ],
+                        )
+                      : FutureBuilder<List<File>>(
+                          future: Stickers.list(),
+                          builder: (c, snap) {
+                            final l = snap.data ?? [];
+                            return GridView.count(
+                              crossAxisCount: 4,
+                              padding: const EdgeInsets.all(10),
+                              mainAxisSpacing: 8,
+                              crossAxisSpacing: 8,
+                              children: [
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(14),
+                                  onTap: () async {
+                                    final r = await FilePicker.platform.pickFiles(type: FileType.image, withData: true, allowMultiple: true);
+                                    if (r == null) return;
+                                    String? er;
+                                    for (final f in r.files.take(10)) {
+                                      if (f.bytes == null) continue;
+                                      final png = await Stickers.toSticker(f.bytes!);
+                                      if (png == null) {
+                                        er = 'Could not create sticker';
+                                        continue;
+                                      }
+                                      final e = await Stickers.add(png);
+                                      if (e != null) er = e;
+                                    }
+                                    if (er != null && mounted) toast(context, er);
+                                    set(() {});
+                                  },
+                                  child: Container(decoration: BoxDecoration(color: kGlass2, border: Border.all(color: kBd), borderRadius: BorderRadius.circular(14)), child: const Center(child: Text('＋', style: TextStyle(fontSize: 36)))),
+                                ),
+                                for (final f in l)
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(14),
+                                    onTap: () {
+                                      Navigator.pop(sheetCtx);
+                                      sendSticker(f);
+                                    },
+                                    onLongPress: () async {
+                                      if (await _ask('Remove sticker?', 'Ye sticker aapki list se hat jayega.', 'Remove')) {
+                                        await Stickers.remove(f);
+                                        set(() {});
+                                      }
+                                    },
+                                    child: Image.file(f, fit: BoxFit.contain),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                ),
+              ]),
+            ),
+          );
+        },
       ),
     );
+  }
+
+  // sticker: type 'sticker', data (<=150KB) message ke andar hi (web jaisa)
+  Future<void> sendSticker(File f) async {
+    if (blockedAt > 0) return;
+    try {
+      final bytes = await f.readAsBytes();
+      final m = ref.push();
+      final key = m.key!;
+      await Media.put(key, bytes, 'png');
+      final base = <String, Object?>{'cid': Session.cid, 'uid': Session.uid, 'name': Session.name, 'type': 'sticker', 'data': Media.toDataUrl(bytes, 'image/png')};
+      setState(() => msgs[key] = {...base, 'data': null, 't': null, '_pending': true});
+      await m.set({...base, 't': ServerValue.timestamp});
+      _afterSend('📷 Sticker');
+    } catch (_) {
+      if (mounted) toast(context, 'Sticker send failed');
+    }
+  }
+
+  Future<void> _saveAsSticker(String key) async {
+    final p = Media.path(key);
+    if (p == null) return;
+    final png = await Stickers.toSticker(await File(p).readAsBytes());
+    if (png == null) {
+      if (mounted) toast(context, 'Could not create sticker');
+      return;
+    }
+    final e = await Stickers.add(png);
+    if (mounted) toast(context, e ?? '⭐ Sticker saved');
   }
 
   Future<void> _sendMedia(String type, List<int> bytes, String mime, String ext, Map<String, Object?> extra) async {
@@ -679,7 +777,7 @@ class _ChatScreenState extends State<ChatScreen> {
       if (path != null) {
         return GestureDetector(
           onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(backgroundColor: Colors.black, appBar: AppBar(backgroundColor: Colors.black), body: Center(child: InteractiveViewer(child: Image.file(File(path))))))),
-          child: ClipRRect(borderRadius: BorderRadius.circular(12), child: Image.file(File(path), width: 230, fit: BoxFit.cover, cacheWidth: 600)),
+          child: ClipRRect(borderRadius: BorderRadius.circular(type == 'sticker' ? 0 : 12), child: Image.file(File(path), width: type == 'sticker' ? 140 : 230, fit: type == 'sticker' ? BoxFit.contain : BoxFit.cover, cacheWidth: 600)),
         );
       }
       return Text(gone ? '📷 Photo · ⚠ not available' : '📷 Photo · ⬇ downloading…');
@@ -762,6 +860,7 @@ class _ChatScreenState extends State<ChatScreen> {
               itemBuilder: (_, i) {
                 final k = keys[i], d = msgs[k]!, mine = d['uid'] == Session.uid;
                 final t = d['t'];
+                final isStk = d['type'] == 'sticker';
                 return Align(
                   alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
                   child: GestureDetector(
@@ -770,7 +869,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     margin: const EdgeInsets.symmetric(vertical: 3),
                     padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
                     constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * .8, minWidth: 64),
-                    decoration: BoxDecoration(
+                    decoration: isStk ? null : BoxDecoration(
                       gradient: mine ? LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [acc.withOpacity(.55), acc.withOpacity(.36)]) : null,
                       color: mine ? null : kGlass,
                       border: Border.all(color: mine ? acc.withOpacity(.6) : kBd),
@@ -979,6 +1078,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:crypto/crypto.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -1318,6 +1418,105 @@ class LocalChat {
   }
 }
 
+// ===== stickers (web jaisa: max 40, <=150KB, phone mein saved) =====
+class Stickers {
+  static Future<Directory> dir() async {
+    final d = await getApplicationDocumentsDirectory();
+    final x = Directory('${d.path}/stickers_${Session.un}');
+    if (!await x.exists()) await x.create(recursive: true);
+    return x;
+  }
+
+  static Future<List<File>> list() async {
+    final d = await dir();
+    final l = d.listSync().whereType<File>().toList()..sort((a, b) => b.path.compareTo(a.path));
+    return l;
+  }
+
+  static Future<Uint8List?> toSticker(Uint8List src) async {
+    for (final w in [256, 200, 150]) {
+      try {
+        final codec = await ui.instantiateImageCodec(src, targetWidth: w);
+        final fi = await codec.getNextFrame();
+        final bd = await fi.image.toByteData(format: ui.ImageByteFormat.png);
+        if (bd == null) continue;
+        final out = bd.buffer.asUint8List();
+        if (out.length <= 150000 || w == 150) return out;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  // null = ok, warna error message
+  static Future<String?> add(Uint8List png) async {
+    final l = await list();
+    if (l.length >= 40) return 'Maximum of 40 stickers can be saved';
+    final f = File('${(await dir()).path}/s_${nowMs()}.png');
+    await f.writeAsBytes(png);
+    return null;
+  }
+
+  static Future<void> remove(File f) async {
+    try {
+      await f.delete();
+    } catch (_) {}
+  }
+}
+
+// ===== chat lock (web jaisa: local map + password hash, rooms/_lkp/{uid} publish) =====
+class LockStore extends ChangeNotifier {
+  static final LockStore i = LockStore();
+  Map<String, dynamic> m = {};
+  String pw = '';
+
+  Future<void> load() async {
+    final p = await SharedPreferences.getInstance();
+    m = asMap(jsonDecode(p.getString('lk_${Session.uid}') ?? '{}'));
+    pw = p.getString('lkpw_${Session.uid}') ?? '';
+    notifyListeners();
+  }
+
+  bool isLocked(String t, String id) => m.containsKey('$t:$id');
+  bool get hasPw => pw.isNotEmpty;
+  bool check(String a) => sha256Hex('${Session.uid}:lock:$a') == pw;
+
+  Future<void> _save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString('lk_${Session.uid}', jsonEncode(m));
+  }
+
+  Future<void> setLocked(String t, String id, bool on) async {
+    if (on) {
+      m['$t:$id'] = 1;
+    } else {
+      m.remove('$t:$id');
+    }
+    await _save();
+    notifyListeners();
+    try {
+      fdb.ref('rooms/_lkp/${Session.uid}/${t == 'd' ? id : 'g_$id'}').set(on ? 1 : null);
+    } catch (_) {}
+  }
+
+  Future<void> setPw(String a) async {
+    pw = sha256Hex('${Session.uid}:lock:$a');
+    final p = await SharedPreferences.getInstance();
+    await p.setString('lkpw_${Session.uid}', pw);
+  }
+
+  Future<void> reset() async {
+    m = {};
+    pw = '';
+    final p = await SharedPreferences.getInstance();
+    await p.remove('lk_${Session.uid}');
+    await p.remove('lkpw_${Session.uid}');
+    try {
+      fdb.ref('rooms/_lkp/${Session.uid}').remove();
+    } catch (_) {}
+    notifyListeners();
+  }
+}
+
 @@@FILE native/lib/dialogs.dart
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -1528,6 +1727,70 @@ Future<void> showSettingsDialog(BuildContext context) {
   );
 }
 
+// 🔒 password: pehli baar naya banao, warna purana daalo (web jaisa)
+Future<bool> lockAuth(BuildContext context) async {
+  final isNew = !LockStore.i.hasPw;
+  final a = TextEditingController(), b = TextEditingController();
+  String err = '';
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (c) => StatefulBuilder(
+      builder: (c, set) => AlertDialog(
+        title: Text(isNew ? '🔒 Create lock password' : '🔒 Enter lock password'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(isNew ? 'Locked chats isi password se khulenge. Minimum 4 characters.' : 'Locked chats kholne ke liye password daalo.', style: const TextStyle(color: kSub, height: 1.4)),
+          const SizedBox(height: 12),
+          TextField(controller: a, obscureText: true, autofocus: true, decoration: InputDecoration(hintText: isNew ? 'New password' : 'Password')),
+          if (isNew) ...[const SizedBox(height: 10), TextField(controller: b, obscureText: true, decoration: const InputDecoration(hintText: 'Confirm password'))],
+          if (err.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(err, style: const TextStyle(color: Color(0xFFFF5A5F)))),
+          if (!isNew)
+            TextButton(
+              onPressed: () async {
+                final r = await showDialog<bool>(
+                  context: c,
+                  builder: (x) => AlertDialog(title: const Text('Reset lock password?'), content: const Text('Reset karne se saare locked chats unlock ho kar main list mein wapas aa jayenge.'), actions: [TextButton(onPressed: () => Navigator.pop(x, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(x, true), child: const Text('Reset'))]),
+                );
+                if (r == true) {
+                  await LockStore.i.reset();
+                  if (c.mounted) Navigator.pop(c, false);
+                }
+              },
+              child: const Text('Forgot password?'),
+            ),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () async {
+              if (isNew) {
+                if (a.text.length < 4) {
+                  set(() => err = 'Minimum 4 characters');
+                  return;
+                }
+                if (a.text != b.text) {
+                  set(() => err = 'Passwords do not match');
+                  return;
+                }
+                await LockStore.i.setPw(a.text);
+                if (c.mounted) Navigator.pop(c, true);
+              } else if (LockStore.i.check(a.text)) {
+                Navigator.pop(c, true);
+              } else {
+                set(() {
+                  err = 'Wrong password';
+                  a.clear();
+                });
+              }
+            },
+            child: Text(isNew ? 'Save' : 'Unlock'),
+          ),
+        ],
+      ),
+    ),
+  );
+  return ok == true;
+}
+
 @@@FILE native/lib/groups.dart
 import 'package:flutter/material.dart';
 import 'core.dart';
@@ -1667,6 +1930,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     Presence.start();
+    LockStore.i.load();
   }
 
   @override
@@ -1780,6 +2044,49 @@ class ChatsTab extends StatefulWidget {
 class _ChatsTabState extends State<ChatsTab> {
   String q = '';
   String f = 'all';
+  bool lockedView = false;
+
+  @override
+  void initState() {
+    super.initState();
+    LockStore.i.addListener(_lk);
+  }
+
+  @override
+  void dispose() {
+    LockStore.i.removeListener(_lk);
+    super.dispose();
+  }
+
+  void _lk() {
+    if (mounted) setState(() {});
+  }
+
+  // chat par long-press: lock / unlock (web jaisa)
+  void _lockMenu(String kind, String id) {
+    final t = kind == 'grp' ? 'g' : 'd';
+    final on = LockStore.i.isLocked(t, id);
+    showModalBottomSheet(
+      context: context,
+      builder: (_) => SafeArea(
+        child: Wrap(children: [
+          ListTile(
+            title: Text(on ? '🔓 Remove from lock' : '🔒 Send to lock'),
+            onTap: () async {
+              Navigator.pop(context);
+              if (on) {
+                await LockStore.i.setLocked(t, id, false);
+                if (mounted) toast(context, 'Chat unlocked');
+              } else if (await lockAuth(context)) {
+                await LockStore.i.setLocked(t, id, true);
+                if (mounted) toast(context, '🔒 Chat locked');
+              }
+            },
+          ),
+        ]),
+      ),
+    );
+  }
 
   Widget chip(String id, String label) {
     final on = f == id, acc = accentOf(context);
@@ -1816,8 +2123,18 @@ class _ChatsTabState extends State<ChatsTab> {
             chip('chats', 'Chats'),
             chip('groups', 'Groups'),
             GestureDetector(
-              onTap: () => toast(context, '🔒 Chat lock native app ke agle phase mein aayega'),
-              child: Container(padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 9), decoration: BoxDecoration(color: kGlass2, border: Border.all(color: kBd), borderRadius: BorderRadius.circular(24)), child: const Text('🔒', style: TextStyle(fontSize: 20))),
+              onTap: () async {
+                if (lockedView) {
+                  setState(() => lockedView = false);
+                } else if (await lockAuth(context)) {
+                  setState(() => lockedView = true);
+                }
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 9),
+                decoration: BoxDecoration(color: lockedView ? accentOf(context).withOpacity(.16) : kGlass2, border: Border.all(color: lockedView ? accentOf(context) : kBd, width: lockedView ? 1.6 : 1), borderRadius: BorderRadius.circular(24)),
+                child: const Text('🔒', style: TextStyle(fontSize: 20)),
+              ),
             ),
           ]),
         ),
@@ -1836,6 +2153,7 @@ class _ChatsTabState extends State<ChatsTab> {
                     final items = <Map<String, dynamic>>[];
                     if (f != 'groups') {
                       cm.forEach((k, v) {
+                        if (LockStore.i.isLocked('d', k) != lockedView) return;
                         final c = asMap(v);
                         final nm = ((c['name'] ?? '') as String).toLowerCase(), un = ((c['un'] ?? '') as String).toLowerCase();
                         if (q.isEmpty || nm.contains(q) || un.contains(q)) items.add({'kind': 'dm', 'k': k, 'c': c, 't': ((c['t'] as num?) ?? 0).toInt(), 'req': c['st'] == 'req'});
@@ -1843,6 +2161,7 @@ class _ChatsTabState extends State<ChatsTab> {
                     }
                     if (f != 'chats') {
                       gm.forEach((k, v) {
+                        if (LockStore.i.isLocked('g', k) != lockedView) return;
                         final c = asMap(v);
                         final nm = ((c['name'] ?? '') as String).toLowerCase();
                         if (q.isEmpty || nm.contains(q)) items.add({'kind': 'grp', 'k': k, 'c': c, 't': ((c['t'] as num?) ?? 0).toInt(), 'req': false});
@@ -1853,16 +2172,17 @@ class _ChatsTabState extends State<ChatsTab> {
                       return r != 0 ? r : (b['t'] as int).compareTo(a['t'] as int);
                     });
                     if (items.isEmpty) {
-                      return Center(child: Padding(padding: const EdgeInsets.all(30), child: Text(f == 'groups' ? 'Abhi koi group nahi.\n👥 dabao aur naya group banao.' : 'Abhi koi chat nahi.\n＋ dabao aur username se contact add karo.', textAlign: TextAlign.center, style: const TextStyle(color: kSub, fontSize: 16, height: 1.5))));
+                      return Center(child: Padding(padding: const EdgeInsets.all(30), child: Text(lockedView ? '🔒 No locked chats.\nKisi chat ko dabaye rakho aur “Send to lock” dabao.' : f == 'groups' ? 'Abhi koi group nahi.\n👥 dabao aur naya group banao.' : 'Abhi koi chat nahi.\n＋ dabao aur username se contact add karo.', textAlign: TextAlign.center, style: const TextStyle(color: kSub, fontSize: 16, height: 1.5))));
                     }
                     return ListView.builder(
                       padding: const EdgeInsets.fromLTRB(8, 14, 8, 130),
                       itemCount: items.length,
                       itemBuilder: (_, i) {
                         final it = items[i];
-                        return it['kind'] == 'grp'
+                        final row = it['kind'] == 'grp'
                             ? GroupRow(key: ValueKey('g${it['k']}'), g: it['k'] as String, c: it['c'] as Map<String, dynamic>)
                             : ContactRow(key: ValueKey(it['k']), k: it['k'] as String, c: it['c'] as Map<String, dynamic>);
+                        return it['req'] == true ? row : GestureDetector(onLongPress: () => _lockMenu(it['kind'] as String, it['k'] as String), child: row);
                       },
                     );
                   },
