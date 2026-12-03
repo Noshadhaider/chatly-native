@@ -18,6 +18,7 @@ jobs:
           flutter create --platforms=android --org com.chatly --project-name chatly .
           M=android/app/src/main/AndroidManifest.xml
           grep -q 'permission.INTERNET' $M || sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.CAMERA"/>\n    <application|' $M
+          grep -q 'RECORD_AUDIO' $M || sed -i 's|<application|<uses-permission android:name="android.permission.RECORD_AUDIO"/>\n    <application|' $M
           sed -i 's|android:label="[^"]*"|android:label="Chatly"|' $M
           for G in android/app/build.gradle android/app/build.gradle.kts; do
             [ -f $G ] && sed -i -E 's/minSdk(Version)?( =)? ?flutter\.minSdkVersion/minSdk\1\2 23/' $G || true
