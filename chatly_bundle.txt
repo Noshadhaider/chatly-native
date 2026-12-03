@@ -152,7 +152,8 @@ import 'home_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   final String other, title;
-  const ChatScreen({super.key, required this.other, required this.title});
+  final String? otherUn, group;
+  const ChatScreen({super.key, required this.other, required this.title, this.otherUn, this.group});
   @override
   State<ChatScreen> createState() => _ChatScreenState();
 }
@@ -165,6 +166,10 @@ class _ChatScreenState extends State<ChatScreen> {
   final Set<String> busy = {};
   final ctl = TextEditingController();
   int maxT = 0;
+  Map<String, dynamic> members = {};
+  Map<String, dynamic> admins = {};
+  bool get isGroup => widget.group != null;
+  String get rdKey => isGroup ? 'rd_g_${widget.group}' : 'rd_${widget.other}';
   // reply / edit / hide / search / block / typing / presence
   Map<String, dynamic>? replyTo;
   String? editKey;
@@ -180,12 +185,23 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
-    room = dmId(Session.uid, widget.other);
+    room = isGroup ? 'g_${widget.group}' : dmId(Session.uid, widget.other);
     ref = fdb.ref('rooms/$room/messages');
     _loadPrefs();
-    subs.add(fdb.ref('rooms/_on/${widget.other}').onValue.listen((e) {
-      if (mounted) setState(() => onl = e.snapshot.value);
-    }));
+    _markRead(nowMs());
+    if (isGroup) {
+      subs.add(fdb.ref('rooms/_grp/${widget.group}').onValue.listen((e) {
+        final g = asMap(e.snapshot.value);
+        if (mounted) setState(() {
+          members = asMap(g['m']);
+          admins = asMap(g['a']);
+        });
+      }));
+    } else {
+      subs.add(fdb.ref('rooms/_on/${widget.other}').onValue.listen((e) {
+        if (mounted) setState(() => onl = e.snapshot.value);
+      }));
+    }
     subs.add(fdb.ref('rooms/$room/typing').onValue.listen((e) {
       final m = asMap(e.snapshot.value)..remove(Session.cid);
       if (mounted) setState(() => typers = m.length);
@@ -213,6 +229,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     _typT?.cancel();
     fdb.ref('rooms/$room/typing/${Session.cid}').remove();
+    SharedPreferences.getInstance().then((p) => p.setInt(rdKey, nowMs()));
     ctl.dispose();
     super.dispose();
   }
@@ -224,7 +241,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!mounted) return;
     setState(() {
       hidden = h;
-      blockedAt = ((b[widget.other] as num?) ?? 0).toInt();
+      blockedAt = isGroup ? 0 : ((b[widget.other] as num?) ?? 0).toInt();
     });
   }
 
@@ -269,6 +286,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   String _status() {
     if (typers > 0) return 'typing…';
+    if (isGroup) return '${members.length} members';
     if (onl == 1) return 'Online';
     if (onl is num && (onl as num) > 1) return lastSeenText((onl as num).toInt());
     return 'Offline';
@@ -278,7 +296,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (t <= maxT) return;
     maxT = t;
     final p = await SharedPreferences.getInstance();
-    await p.setInt('rd_${widget.other}', t);
+    await p.setInt(rdKey, t);
   }
 
   void _put(DataSnapshot s) {
@@ -313,12 +331,12 @@ class _ChatScreenState extends State<ChatScreen> {
       } else if (d['mref'] is String && (ty == 'image' || ty == 'file' || ty == 'video' || ty == 'audio' || ty == 'sticker')) {
         busy.add(key);
         final rid = d['mref'] as String;
-        final url = await Relay.fetchAndRelease(rid);
-        if (url == null) {
+        final rd = await Relay.fetch(rid);
+        if (rd == null) {
           if (mounted) setState(() => msgs[key]?['_gone'] = true);
         } else {
-          final p = await Media.putDataUrl(key, url, fname: fname);
-          if (p != null && d['uid'] != Session.uid) await Relay.release(rid);
+          final p = await Media.putDataUrl(key, rd.d, fname: fname);
+          if (p != null && d['uid'] != Session.uid) await Relay.release(rid, rd.n);
         }
       }
     } catch (_) {
@@ -358,6 +376,20 @@ class _ChatScreenState extends State<ChatScreen> {
       setState(() => replyTo = null);
     }
     await ref.push().set(o);
+    _afterSend(t);
+  }
+
+  // group: sabki group list mein last message + time update (web jaisa)
+  void _afterSend(String preview) {
+    if (!isGroup || members.isEmpty) return;
+    final g = widget.group!, t = nowMs();
+    final u = <String, Object?>{};
+    for (final x in members.keys) {
+      u['rooms/_ug/$x/$g/name'] = widget.title;
+      u['rooms/_ug/$x/$g/t'] = t;
+      u['rooms/_ug/$x/$g/lm'] = '${x == Session.uid ? 'You' : Session.name}: ${preview.length > 60 ? preview.substring(0, 60) : preview}';
+    }
+    fdb.ref().update(u).catchError((_) {});
   }
 
   void _startReply(String key, Map<String, dynamic> d) {
@@ -438,6 +470,22 @@ class _ChatScreenState extends State<ChatScreen> {
       } else if (await _ask('🚫 Block contact?', '${widget.title} blocked ho jayega. Naye messages nahi dikhenge aur aap message nahi bhej paoge.', 'Block')) {
         _setBlock(true);
       }
+    } else if (v == 'info') {
+      final names = members.entries.map((e) => '${e.value}${admins.containsKey(e.key) ? '  (admin)' : ''}').toList();
+      await showDialog(
+        context: context,
+        builder: (c) => AlertDialog(title: Text('👥 ${widget.title}'), content: SingleChildScrollView(child: Text(names.join('\n'), style: const TextStyle(fontSize: 16, height: 1.6))), actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('Close'))]),
+      );
+    } else if (v == 'leave') {
+      if (await _ask('Leave group?', '${widget.title} se bahar aa jaoge.', 'Leave')) {
+        final g = widget.group!, me = Session.uid;
+        final others = members.keys.where((k) => k != me).toList();
+        final u = <String, Object?>{'rooms/_ug/$me/$g': null, 'rooms/_grp/$g/m/$me': null, 'rooms/_grp/$g/u/$me': null, 'rooms/_grp/$g/a/$me': null};
+        final adm = admins.keys.where((k) => k != me).toList();
+        if (adm.isEmpty && others.isNotEmpty) u['rooms/_grp/$g/a/${others.first}'] = 1;
+        await fdb.ref().update(u);
+        if (mounted) Navigator.pop(context);
+      }
     } else if (v == 'remove') {
       if (await _ask('Remove contact?', '${widget.title} contact list se hat jayega.', 'Remove')) {
         await fdb.ref().update({'rooms/_con/${Session.uid}/${widget.other}': null, 'rooms/_con/${widget.other}/${Session.uid}': null});
@@ -454,8 +502,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final base = <String, Object?>{'cid': Session.cid, 'uid': Session.uid, 'name': Session.name, 'type': type, ...extra};
     setState(() => msgs[key] = {...base, 't': null, '_pending': true});
     try {
-      final rid = await Relay.upload(Media.toDataUrl(bytes, mime), room);
+      final nRecv = isGroup ? (members.length > 1 ? members.length - 1 : 1) : 1;
+      final rid = await Relay.upload(Media.toDataUrl(bytes, mime), room, n: nRecv);
       await m.set({...base, 'mref': rid, 't': ServerValue.timestamp});
+      _afterSend(snipOf({'type': type, 'fname': extra['fname']}));
     } catch (_) {
       if (mounted) {
         setState(() => msgs.remove(key));
@@ -583,7 +633,7 @@ class _ChatScreenState extends State<ChatScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
             child: Row(children: [
               IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => Navigator.pop(context)),
-              Avatar(widget.title, size: 48),
+              Avatar(widget.title, size: 48, un: isGroup ? null : widget.otherUn),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -596,8 +646,10 @@ class _ChatScreenState extends State<ChatScreen> {
                 itemBuilder: (_) => [
                   const PopupMenuItem(value: 'search', child: Text('🔍 Search in chat')),
                   const PopupMenuItem(value: 'clear', child: Text('🧹 Clear my chat')),
-                  PopupMenuItem(value: 'block', child: Text(blockedAt > 0 ? '✅ Unblock' : '🚫 Block')),
-                  const PopupMenuItem(value: 'remove', child: Text('👤 Remove contact')),
+                  if (isGroup) const PopupMenuItem(value: 'info', child: Text('ℹ️ Group info')),
+                  if (isGroup) const PopupMenuItem(value: 'leave', child: Text('🚪 Leave group')),
+                  if (!isGroup) PopupMenuItem(value: 'block', child: Text(blockedAt > 0 ? '✅ Unblock' : '🚫 Block')),
+                  if (!isGroup) const PopupMenuItem(value: 'remove', child: Text('👤 Remove contact')),
                 ],
               ),
             ]),
@@ -631,6 +683,8 @@ class _ChatScreenState extends State<ChatScreen> {
                       boxShadow: const [BoxShadow(color: Color(0x2E000000), blurRadius: 3, offset: Offset(0, 1))],
                     ),
                     child: Column(crossAxisAlignment: CrossAxisAlignment.end, mainAxisSize: MainAxisSize.min, children: [
+                      if (isGroup && !mine)
+                        Align(alignment: Alignment.centerLeft, child: Padding(padding: const EdgeInsets.only(bottom: 3), child: Text('${d['name'] ?? ''}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14, color: HSLColor.fromAHSL(1, ((d['uid'] ?? '') as String).codeUnits.fold<int>(0, (a, b) => (a * 31 + b) & 0xFFFF) % 360.0, .75, .72).toColor())))),
                       if (d['rp'] is Map) _quote(asMap(d['rp'])),
                       Align(alignment: Alignment.centerLeft, child: _body(k, d)),
                       const SizedBox(height: 3),
@@ -707,6 +761,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:crypto/crypto.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_database/firebase_database.dart';
@@ -850,29 +906,81 @@ class Media {
 }
 
 // Relay: bhejne wala upload karta hai, lene wala phone mein save karke server se hata deta hai.
+class RelayData {
+  final String d;
+  final int n;
+  RelayData(this.d, this.n);
+}
+
 class Relay {
-  static Future<String> upload(String dataUrl, String room) async {
+  static Future<String> upload(String dataUrl, String room, {int n = 1}) async {
     final rid = fdb.ref('relay').push().key!;
-    await fdb.ref('relay/$rid').set({'d': dataUrl, 't': nowMs(), 'r': room, 'u': Session.uid, 'n': 1});
+    await fdb.ref('relay/$rid').set({'d': dataUrl, 't': nowMs(), 'r': room, 'u': Session.uid, 'n': n});
     await fdb.ref('relayIdx/$rid').set({'t': nowMs(), 'r': room});
     return rid;
   }
 
-  // null = server par nahi mila (expire/delete), error = network
-  static Future<String?> fetchAndRelease(String rid) async {
+  // null = server par nahi mila (expire/delete)
+  static Future<RelayData?> fetch(String rid) async {
     final s = await fdb.ref('relay/$rid').get();
     if (!s.exists) return null;
     final v = asMap(s.value);
     final d = v['d'];
     if (d is! String) return null;
-    return d;
+    return RelayData(d, ((v['n'] as num?) ?? 0).toInt());
   }
 
-  static Future<void> release(String rid) async {
+  static Future<void> _drop(String rid) async {
     try {
       await fdb.ref('relay/$rid').remove();
       await fdb.ref('relayIdx/$rid').remove();
     } catch (_) {}
+  }
+
+  // phone mein save hone ke BAAD hi call karo. DM: turant delete. Group: sab members ke lene ke baad.
+  static Future<void> release(String rid, int n) async {
+    try {
+      if (n == 1) {
+        await _drop(rid);
+      } else if (n > 1) {
+        await fdb.ref('relay/$rid/g/${Session.uid}').set(1);
+        final g = await fdb.ref('relay/$rid/g').get();
+        if (g.children.length >= n) await _drop(rid);
+      }
+    } catch (_) {}
+  }
+}
+
+// profile photo (rooms/_n/{un}/dp = "data:image/jpeg;base64,...")
+class DpCache extends ChangeNotifier {
+  static final DpCache i = DpCache();
+  final Map<String, Uint8List> map = {};
+  final Set<String> _asked = {};
+  Uint8List? get(String un) {
+    if (un.isEmpty) return null;
+    if (!_asked.contains(un)) {
+      _asked.add(un);
+      _load(un);
+    }
+    return map[un];
+  }
+
+  Future<void> _load(String un) async {
+    try {
+      final s = await fdb.ref('rooms/_n/$un/dp').get();
+      final v = s.value;
+      if (v is String && v.contains(',')) {
+        map[un] = base64Decode(v.substring(v.indexOf(',') + 1));
+        notifyListeners();
+      }
+    } catch (_) {
+      _asked.remove(un);
+    }
+  }
+
+  void setLocal(String un, List<int> bytes) {
+    map[un] = Uint8List.fromList(bytes);
+    notifyListeners();
   }
 }
 
@@ -995,6 +1103,7 @@ class LocalChat {
 
 @@@FILE native/lib/dialogs.dart
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'core.dart';
 import 'main.dart';
 import 'home_screen.dart';
@@ -1041,7 +1150,7 @@ Future<void> showProfileDialog(BuildContext context, VoidCallback onLogout) {
           Transform.translate(
             offset: const Offset(0, -58),
             child: Column(children: [
-              Container(padding: const EdgeInsets.all(5), decoration: const BoxDecoration(shape: BoxShape.circle, color: kBg), child: Avatar(Session.name, size: 108)),
+              Container(padding: const EdgeInsets.all(5), decoration: const BoxDecoration(shape: BoxShape.circle, color: kBg), child: Avatar(Session.name, size: 108, un: Session.un)),
               const SizedBox(height: 10),
               Text(Session.name, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
               const SizedBox(height: 8),
@@ -1053,6 +1162,19 @@ Future<void> showProfileDialog(BuildContext context, VoidCallback onLogout) {
             child: Transform.translate(
               offset: const Offset(0, -38),
               child: Column(children: [
+                _pbtn('📷 Change photo', () async {
+                  final x = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 360, maxHeight: 360, imageQuality: 78);
+                  if (x == null) return;
+                  try {
+                    final b = await x.readAsBytes();
+                    final url = Media.toDataUrl(b, 'image/jpeg');
+                    await fdb.ref('rooms/_n/${Session.un}').update({'dp': url, 'dpf': url});
+                    DpCache.i.setLocal(Session.un, b);
+                    if (c.mounted) toast(c, 'Photo updated ✓');
+                  } catch (_) {
+                    if (c.mounted) toast(c, 'Could not update photo');
+                  }
+                }),
                 _pbtn('✏️ Edit profile', () async {
                   final nm = await _input(c, 'Edit profile', hint: 'Your name', init: Session.name, max: 30);
                   if (nm == null || nm.trim().isEmpty) return;
@@ -1189,6 +1311,116 @@ Future<void> showSettingsDialog(BuildContext context) {
   );
 }
 
+@@@FILE native/lib/groups.dart
+import 'package:flutter/material.dart';
+import 'core.dart';
+import 'main.dart';
+import 'home_screen.dart';
+import 'chat_screen.dart';
+
+// web jaisa: rooms/_grp/{g} = {name, owner, t, m:{uid:name}, u:{uid:un}, a:{uid:1}}
+//            rooms/_ug/{uid}/{g} = {name, t, lm}
+class CreateGroupScreen extends StatefulWidget {
+  const CreateGroupScreen({super.key});
+  @override
+  State<CreateGroupScreen> createState() => _CreateGroupScreenState();
+}
+
+class _CreateGroupScreenState extends State<CreateGroupScreen> {
+  final name = TextEditingController();
+  Map<String, Map<String, dynamic>> contacts = {};
+  final Set<String> sel = {};
+  bool busy = false, loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    fdb.ref('rooms/_con/${Session.uid}').get().then((s) {
+      final m = asMap(s.value);
+      m.removeWhere((k, v) => asMap(v)['st'] != 'ok');
+      if (mounted) {
+        setState(() {
+          contacts = m.map((k, v) => MapEntry(k, asMap(v)));
+          loaded = true;
+        });
+      }
+    }).catchError((_) {
+      if (mounted) setState(() => loaded = true);
+    });
+  }
+
+  Future<void> create() async {
+    final nm = name.text.trim();
+    if (nm.isEmpty) {
+      toast(context, 'Enter a group name');
+      return;
+    }
+    if (sel.isEmpty) {
+      toast(context, 'Select at least 1 member');
+      return;
+    }
+    setState(() => busy = true);
+    try {
+      final g = fdb.ref('rooms/_grp').push().key!, t = nowMs();
+      final m = <String, Object?>{Session.uid: Session.name};
+      final un = <String, Object?>{Session.uid: Session.un};
+      for (final k in sel) {
+        m[k] = contacts[k]?['name'] ?? 'Member';
+        final u = contacts[k]?['un'];
+        if (u != null) un[k] = u;
+      }
+      final u = <String, Object?>{
+        'rooms/_grp/$g': {'name': nm, 'owner': Session.uid, 't': t, 'm': m, 'u': un, 'a': {Session.uid: 1}},
+      };
+      for (final k in m.keys) {
+        u['rooms/_ug/$k/$g'] = {'name': nm, 't': t, 'lm': '👥 Group created'};
+      }
+      await fdb.ref().update(u);
+      if (!mounted) return;
+      Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => ChatScreen(other: '', title: nm, group: g)));
+    } catch (_) {
+      if (mounted) {
+        setState(() => busy = false);
+        toast(context, 'Could not create group');
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final acc = accentOf(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('New group', style: TextStyle(fontWeight: FontWeight.w800))),
+      body: SafeArea(
+        child: Column(children: [
+          Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 8), child: TextField(controller: name, maxLength: 25, decoration: const InputDecoration(hintText: 'Group name', counterText: ''))),
+          const Padding(padding: EdgeInsets.fromLTRB(18, 6, 18, 6), child: Align(alignment: Alignment.centerLeft, child: Text('Add members', style: TextStyle(color: kSub, fontWeight: FontWeight.w700)))),
+          Expanded(
+            child: !loaded
+                ? const Center(child: CircularProgressIndicator())
+                : contacts.isEmpty
+                    ? const Center(child: Text('Pehle koi contact add karo.', style: TextStyle(color: kSub)))
+                    : ListView(
+                        children: contacts.entries.map((e) {
+                          final n = (e.value['name'] ?? 'Guest') as String;
+                          return CheckboxListTile(
+                            value: sel.contains(e.key),
+                            activeColor: acc,
+                            secondary: Avatar(n, size: 44, un: e.value['un'] as String?),
+                            title: Text(n, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
+                            subtitle: Text('@${e.value['un'] ?? ''}', style: const TextStyle(color: kSub)),
+                            onChanged: (v) => setState(() => v == true ? sel.add(e.key) : sel.remove(e.key)),
+                          );
+                        }).toList(),
+                      ),
+          ),
+          Padding(padding: const EdgeInsets.all(16), child: SizedBox(width: double.infinity, height: 54, child: FilledButton(onPressed: busy ? null : create, child: Text(busy ? 'Creating…' : 'Create group (${sel.length})')))),
+        ]),
+      ),
+    );
+  }
+}
+
 @@@FILE native/lib/home_screen.dart
 import 'dart:async';
 import 'package:flutter/material.dart';
@@ -1199,6 +1431,7 @@ import 'chat_screen.dart';
 import 'status_screen.dart';
 import 'settings_screen.dart';
 import 'dialogs.dart';
+import 'groups.dart';
 
 void toast(BuildContext c, String t) =>
     ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(t), duration: const Duration(seconds: 2)));
@@ -1257,7 +1490,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               const Spacer(),
               GestureDetector(
                 onTap: () => showProfileDialog(context, widget.onLogout),
-                child: Container(padding: const EdgeInsets.all(2), decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: kBd, width: 2)), child: Avatar(Session.name, size: 44)),
+                child: Container(padding: const EdgeInsets.all(2), decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: kBd, width: 2)), child: Avatar(Session.name, size: 44, un: Session.un)),
               ),
             ]),
           ),
@@ -1375,31 +1608,50 @@ class _ChatsTabState extends State<ChatsTab> {
           child: Container(
             width: double.infinity,
             decoration: const BoxDecoration(color: Color(0x40102029), borderRadius: BorderRadius.vertical(top: Radius.circular(40)), border: Border(top: BorderSide(color: kBd))),
-            child: f == 'groups'
-                ? const Center(child: Padding(padding: EdgeInsets.all(30), child: Text('👥 Groups native app mein agle phase mein aa rahe hain.', textAlign: TextAlign.center, style: TextStyle(color: kSub, fontSize: 16, height: 1.5))))
-                : StreamBuilder(
-                    stream: fdb.ref('rooms/_con/${Session.uid}').onValue,
-                    builder: (context, snap) {
-                      final m = asMap(snap.data?.snapshot.value);
-                      final list = m.entries.map((e) => MapEntry(e.key, asMap(e.value))).where((e) {
-                        if (q.isEmpty) return true;
-                        return ((e.value['name'] ?? '') as String).toLowerCase().contains(q) || ((e.value['un'] ?? '') as String).toLowerCase().contains(q);
-                      }).toList()
-                        ..sort((a, b) {
-                          int rank(Map x) => x['st'] == 'req' ? 0 : 1;
-                          final r = rank(a.value).compareTo(rank(b.value));
-                          return r != 0 ? r : ((b.value['t'] as num?) ?? 0).compareTo((a.value['t'] as num?) ?? 0);
-                        });
-                      if (list.isEmpty) {
-                        return const Center(child: Padding(padding: EdgeInsets.all(30), child: Text('Abhi koi chat nahi.\n＋ dabao aur username se contact add karo.', textAlign: TextAlign.center, style: TextStyle(color: kSub, fontSize: 16, height: 1.5))));
-                      }
-                      return ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(8, 14, 8, 130),
-                        itemCount: list.length,
-                        itemBuilder: (_, i) => ContactRow(key: ValueKey(list[i].key), k: list[i].key, c: list[i].value),
-                      );
-                    },
-                  ),
+            child: StreamBuilder(
+              stream: fdb.ref('rooms/_con/${Session.uid}').onValue,
+              builder: (context, snap) {
+                final cm = asMap(snap.data?.snapshot.value);
+                return StreamBuilder(
+                  stream: fdb.ref('rooms/_ug/${Session.uid}').onValue,
+                  builder: (context, snap2) {
+                    final gm = asMap(snap2.data?.snapshot.value);
+                    final items = <Map<String, dynamic>>[];
+                    if (f != 'groups') {
+                      cm.forEach((k, v) {
+                        final c = asMap(v);
+                        final nm = ((c['name'] ?? '') as String).toLowerCase(), un = ((c['un'] ?? '') as String).toLowerCase();
+                        if (q.isEmpty || nm.contains(q) || un.contains(q)) items.add({'kind': 'dm', 'k': k, 'c': c, 't': ((c['t'] as num?) ?? 0).toInt(), 'req': c['st'] == 'req'});
+                      });
+                    }
+                    if (f != 'chats') {
+                      gm.forEach((k, v) {
+                        final c = asMap(v);
+                        final nm = ((c['name'] ?? '') as String).toLowerCase();
+                        if (q.isEmpty || nm.contains(q)) items.add({'kind': 'grp', 'k': k, 'c': c, 't': ((c['t'] as num?) ?? 0).toInt(), 'req': false});
+                      });
+                    }
+                    items.sort((a, b) {
+                      final r = (b['req'] == true ? 1 : 0).compareTo(a['req'] == true ? 1 : 0);
+                      return r != 0 ? r : (b['t'] as int).compareTo(a['t'] as int);
+                    });
+                    if (items.isEmpty) {
+                      return Center(child: Padding(padding: const EdgeInsets.all(30), child: Text(f == 'groups' ? 'Abhi koi group nahi.\n👥 dabao aur naya group banao.' : 'Abhi koi chat nahi.\n＋ dabao aur username se contact add karo.', textAlign: TextAlign.center, style: const TextStyle(color: kSub, fontSize: 16, height: 1.5))));
+                    }
+                    return ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(8, 14, 8, 130),
+                      itemCount: items.length,
+                      itemBuilder: (_, i) {
+                        final it = items[i];
+                        return it['kind'] == 'grp'
+                            ? GroupRow(key: ValueKey('g${it['k']}'), g: it['k'] as String, c: it['c'] as Map<String, dynamic>)
+                            : ContactRow(key: ValueKey(it['k']), k: it['k'] as String, c: it['c'] as Map<String, dynamic>);
+                      },
+                    );
+                  },
+                );
+              },
+            ),
           ),
         ),
       ]),
@@ -1408,7 +1660,7 @@ class _ChatsTabState extends State<ChatsTab> {
         bottom: 16,
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           GestureDetector(
-            onTap: () => toast(context, '👥 Groups native app mein agle phase mein aayenge'),
+            onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const CreateGroupScreen())),
             child: Container(width: 52, height: 52, decoration: BoxDecoration(shape: BoxShape.circle, color: kGlass, border: Border.all(color: kBd)), child: const Center(child: Text('👥', style: TextStyle(fontSize: 24)))),
           ),
           const SizedBox(height: 14),
@@ -1476,7 +1728,7 @@ class _ContactRowState extends State<ContactRow> {
         ]);
     if (st == 'req') {
       return shell(Row(children: [
-        Avatar(name, size: 56),
+        Avatar(name, size: 56, un: c['un'] as String?),
         const SizedBox(width: 14),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 19)), const Text('Wants to chat with you', style: TextStyle(color: kSub, fontSize: 14))])),
         IconButton(icon: Icon(Icons.check_circle, color: acc, size: 30), onPressed: () => fdb.ref().update({'rooms/_con/${Session.uid}/$k/st': 'ok', 'rooms/_con/$k/${Session.uid}/st': 'ok'})),
@@ -1501,7 +1753,7 @@ class _ContactRowState extends State<ContactRow> {
     return shell(
       Row(children: [
         Stack(clipBehavior: Clip.none, children: [
-          Avatar(name, size: 56),
+          Avatar(name, size: 56, un: c['un'] as String?),
           if (isOn) Positioned(right: -1, bottom: -1, child: Container(width: 16, height: 16, decoration: BoxDecoration(color: const Color(0xFF25D366), shape: BoxShape.circle, border: Border.all(color: kBg, width: 2.5)))),
         ]),
         const SizedBox(width: 14),
@@ -1525,7 +1777,7 @@ class _ContactRowState extends State<ContactRow> {
       ]),
       onTap: st == 'ok'
           ? () async {
-              await Navigator.push(context, MaterialPageRoute(builder: (_) => ChatScreen(other: k, title: name)));
+              await Navigator.push(context, MaterialPageRoute(builder: (_) => ChatScreen(other: k, title: name, otherUn: c['un'] as String?)));
               _rd();
             }
           : null,
@@ -1533,7 +1785,67 @@ class _ContactRowState extends State<ContactRow> {
   }
 }
 
+class GroupRow extends StatefulWidget {
+  final String g;
+  final Map<String, dynamic> c;
+  const GroupRow({super.key, required this.g, required this.c});
+  @override
+  State<GroupRow> createState() => _GroupRowState();
+}
+
+class _GroupRowState extends State<GroupRow> {
+  int rd = 0;
+  @override
+  void initState() {
+    super.initState();
+    _rd();
+  }
+
+  Future<void> _rd() async {
+    final p = await SharedPreferences.getInstance();
+    final v = p.getInt('rd_g_${widget.g}') ?? 0;
+    if (mounted) setState(() => rd = v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.c, name = (c['name'] ?? 'Group') as String, lm = (c['lm'] ?? '👥 Group') as String;
+    final t = ((c['t'] as num?) ?? 0).toInt();
+    final unread = !lm.startsWith('You:') && t > rd && lm != '👥 Group created';
+    final acc = accentOf(context);
+    return Column(children: [
+      InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () async {
+          await Navigator.push(context, MaterialPageRoute(builder: (_) => ChatScreen(other: '', title: name, group: widget.g)));
+          _rd();
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+          child: Row(children: [
+            Avatar(name, size: 56, dp: c['dp'] as String?),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 19)),
+                const SizedBox(height: 3),
+                Text(lm, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: unread ? Colors.white : kSub, fontSize: 15, fontWeight: unread ? FontWeight.w600 : FontWeight.w400)),
+              ]),
+            ),
+            if (unread) Container(width: 12, height: 12, decoration: BoxDecoration(color: acc, shape: BoxShape.circle)),
+            const SizedBox(width: 6),
+            const Text('👥', style: TextStyle(fontSize: 20)),
+          ]),
+        ),
+      ),
+      const Divider(height: 1, indent: 12, endIndent: 12, color: Color(0x1FFFFFFF)),
+    ]);
+  }
+}
+
 @@@FILE native/lib/main.dart
+import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
@@ -1708,15 +2020,16 @@ class _ChatlyAppState extends State<ChatlyApp> {
 class Avatar extends StatelessWidget {
   final String name;
   final double size;
-  const Avatar(this.name, {super.key, this.size = 42});
+  final String? un, dp;
+  const Avatar(this.name, {super.key, this.size = 42, this.un, this.dp});
   static const _gr = [
     [Color(0xFF7C3AED), Color(0xFF4F46E5)], [Color(0xFF0EA5E9), Color(0xFF2563EB)],
     [Color(0xFF10B981), Color(0xFF059669)], [Color(0xFFF59E0B), Color(0xFFEA580C)],
     [Color(0xFFEC4899), Color(0xFFDB2777)], [Color(0xFF14B8A6), Color(0xFF0D9488)],
     [Color(0xFF8B5CF6), Color(0xFF6D28D9)], [Color(0xFFEF4444), Color(0xFFDC2626)],
   ];
-  @override
-  Widget build(BuildContext context) {
+
+  Widget _letter() {
     final n = name.trim();
     var h = 0;
     for (final c in n.codeUnits) {
@@ -1730,6 +2043,27 @@ class Avatar extends StatelessWidget {
       decoration: BoxDecoration(shape: BoxShape.circle, gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: g)),
       child: Text(n.isEmpty ? '?' : String.fromCharCode(n.runes.first).toUpperCase(), style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: size * .55)),
     );
+  }
+
+  Widget _img(Uint8List b) => ClipOval(child: Image.memory(b, width: size, height: size, fit: BoxFit.cover, gaplessPlayback: true));
+
+  @override
+  Widget build(BuildContext context) {
+    if (dp != null && dp!.contains(',')) {
+      try {
+        return _img(base64Decode(dp!.substring(dp!.indexOf(',') + 1)));
+      } catch (_) {}
+    }
+    if (un != null && un!.isNotEmpty) {
+      return AnimatedBuilder(
+        animation: DpCache.i,
+        builder: (c, _) {
+          final b = DpCache.i.get(un!);
+          return b != null ? _img(b) : _letter();
+        },
+      );
+    }
+    return _letter();
   }
 }
 
